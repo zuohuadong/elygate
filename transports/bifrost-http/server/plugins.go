@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/plugins/codexfingerprint"
 	"github.com/maximhq/bifrost/plugins/compat"
 	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/plugins/logging"
@@ -207,6 +208,13 @@ func loadBuiltinPlugin(ctx context.Context, name string, pluginConfig any, bifro
 			return nil, fmt.Errorf("failed to marshal otel plugin config: %w", err)
 		}
 		return otel.Init(ctx, otelConfig, logger, bifrostConfig.ModelCatalog, handlers.GetVersion())
+
+	case codexfingerprint.PluginName:
+		fingerprintConfig, err := MarshalPluginConfig[codexfingerprint.Config](pluginConfig)
+		if err != nil {
+			return nil, fmt.Errorf("failed to marshal codex fingerprint plugin config: %w", err)
+		}
+		return codexfingerprint.Init(fingerprintConfig, logger)
 
 	case compat.PluginName:
 		compatConfig, err := MarshalPluginConfig[compat.Config](pluginConfig)

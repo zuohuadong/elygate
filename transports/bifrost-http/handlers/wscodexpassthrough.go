@@ -265,7 +265,7 @@ func (h *WSCodexPassthroughHandler) handleUpgrade(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	upstream, upgradeHeaders, refusal := h.dialUpstream(safeHeaders, callerAuth)
+	upstream, upgradeHeaders, refusal := h.dialUpstream(admissionCtx, safeHeaders, callerAuth)
 	if refusal != nil {
 		releaseCaller()
 		releaseSlot()
@@ -351,7 +351,7 @@ func (h *WSCodexPassthroughHandler) enforceAuthOnInference() bool {
 // dialUpstream opens the chatgpt.com socket with the caller's token. On failure it returns the
 // response to send instead of upgrading: the upstream's own refusal when it answered, 502 when
 // it could not be reached.
-func (h *WSCodexPassthroughHandler) dialUpstream(safeHeaders map[string]string, callerAuth string) (*ws.Conn, map[string]string, func(*fasthttp.RequestCtx)) {
+func (h *WSCodexPassthroughHandler) dialUpstream(ctx *schemas.BifrostContext, safeHeaders map[string]string, callerAuth string) (*ws.Conn, map[string]string, func(*fasthttp.RequestCtx)) {
 	headers := http.Header{}
 	var proxyConfig *schemas.ProxyConfig
 	if h.config != nil {
@@ -370,6 +370,23 @@ func (h *WSCodexPassthroughHandler) dialUpstream(safeHeaders map[string]string, 
 	for name, value := range safeHeaders {
 		if !isCodexHandshakeOnlyHeader(name) {
 			headers.Set(name, value)
+		}
+	}
+	// A fingerprint plugin's headers go last, so the identity the upstream sees is the
+	// operator's choice rather than whatever client version is installed. They still cannot
+	// take over the handshake (see codexPluginHeaderAllowed).
+	if h.config != nil {
+		for _, plugin := range h.config.GetLoadedLLMPlugins() {
+			fingerprint, ok := plugin.(schemas.CodexHandshakeFingerprint)
+			if !ok {
+				continue
+			}
+			for name, value := range fingerprint.CodexHandshakeHeaders(ctx) {
+				if value == "" || !codexPluginHeaderAllowed(name) {
+					continue
+				}
+				headers.Set(name, value)
+			}
 		}
 	}
 	headers.Set("Authorization", callerAuth)
@@ -420,6 +437,23 @@ func mirrorUpstreamRefusal(resp *http.Response) func(*fasthttp.RequestCtx) {
 
 // isCodexHandshakeOnlyHeader reports a header that belongs to the client's own handshake or
 // connection and must not be copied onto the upstream dial or a turn's request headers.
+// codexPluginHeaderAllowed reports whether a fingerprint plugin may set this handshake header.
+// The relay owns the upgrade itself: a plugin-supplied Upgrade, Connection, Host,
+// Content-Length, Cookie, Authorization or Sec-WebSocket-* value would hand the socket to the
+// plugin instead of to Codex, so those are refused even when a plugin returns them.
+func codexPluginHeaderAllowed(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" || strings.HasPrefix(lower, "sec-websocket-") || strings.HasPrefix(lower, "sec-websocket.") {
+		return false
+	}
+	switch lower {
+	case "upgrade", "connection", "host", "content-length", "content-type", "cookie",
+		"authorization", "origin", "keep-alive", "te", "proxy-authorization":
+		return false
+	}
+	return true
+}
+
 func isCodexHandshakeOnlyHeader(name string) bool {
 	if strings.HasPrefix(name, "sec-websocket-") {
 		return true

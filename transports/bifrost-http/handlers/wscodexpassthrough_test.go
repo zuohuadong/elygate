@@ -1427,3 +1427,83 @@ func BenchmarkPeekCodexEvent(b *testing.B) {
 		_ = peekCodexEvent(frames[i%len(frames)])
 	}
 }
+
+// codexFingerprintStub is the plugin surface the relay reads: the handshake hook plus a
+// no-op LLMPlugin implementation, since the plugin is registered through the LLM pipeline.
+type codexFingerprintStub struct {
+	headers map[string]string
+	calls   int
+}
+
+func (p *codexFingerprintStub) GetName() string { return "codex-fingerprint-stub" }
+func (p *codexFingerprintStub) Cleanup() error  { return nil }
+func (p *codexFingerprintStub) PreRequestHook(*schemas.BifrostContext, *schemas.BifrostRequest) error {
+	return nil
+}
+func (p *codexFingerprintStub) PreLLMHook(_ *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	return req, nil, nil
+}
+func (p *codexFingerprintStub) PostLLMHook(_ *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	return resp, bifrostErr, nil
+}
+func (p *codexFingerprintStub) CodexHandshakeHeaders(*schemas.BifrostContext) map[string]string {
+	p.calls++
+	return p.headers
+}
+
+func TestCodexHandshakeAppliesFingerprintHeadersAfterTheCallersOwn(t *testing.T) {
+	stub := &codexFingerprintStub{headers: map[string]string{
+		"User-Agent":  "codex_cli_rs/0.149.1 (Mac OS 26.3.1; arm64) iTerm.app/3.6.9",
+		"originator":  "codex_cli_rs",
+		"openai-beta": "responses_websockets=2026-02-06",
+		// The relay owns these: a plugin must not be able to take over the socket or the
+		// caller's credentials.
+		"Authorization":     "Bearer plugin-token",
+		"Cookie":            "auth-openid=plugin",
+		"Host":              "plugin.example",
+		"Upgrade":           "plugin-upgrade",
+		"Connection":        "plugin-connection",
+		"Sec-WebSocket-Key": "plugin-key",
+		"Content-Length":    "1",
+	}}
+	plugins := []schemas.LLMPlugin{stub}
+	config := &lib.Config{}
+	config.LLMPlugins.Store(&plugins)
+
+	f := newCodexRelayFixture(t, config)
+	f.dial(t, codexHeaders())
+	f.upstream.accept(t)
+
+	seen := f.upstream.seenHandshake()
+	assert.Equal(t, 1, stub.calls, "the hook runs once per handshake")
+	assert.Equal(t, "codex_cli_rs/0.149.1 (Mac OS 26.3.1; arm64) iTerm.app/3.6.9", seen.Get("User-Agent"))
+	assert.Equal(t, "codex_cli_rs", seen.Get("Originator"))
+	assert.Equal(t, "responses_websockets=2026-02-06", seen.Get("OpenAI-Beta"))
+	assert.Equal(t, "Bearer "+codexTestToken, seen.Get("Authorization"), "the caller's token still authenticates upstream")
+	assert.Empty(t, seen.Get("Cookie"), "the caller's cookies are not forwarded, and a plugin cannot add its own")
+	assert.NotEqual(t, "plugin.example", seen.Get("Host"))
+	assert.NotEqual(t, "plugin-upgrade", seen.Get("Upgrade"))
+	assert.NotEqual(t, "plugin-key", seen.Get("Sec-Websocket-Key"))
+}
+
+func TestCodexHandshakeWithoutAFingerprintPluginKeepsTheClientIdentity(t *testing.T) {
+	f := newCodexRelayFixture(t, &lib.Config{})
+	headers := codexHeaders()
+	headers.Set("User-Agent", "codex_cli_rs/0.1.0 (client)")
+	f.dial(t, headers)
+	f.upstream.accept(t)
+	assert.Equal(t, "codex_cli_rs/0.1.0 (client)", f.upstream.seenHandshake().Get("User-Agent"))
+}
+
+func TestCodexPluginHeaderAllowed(t *testing.T) {
+	for _, name := range []string{"User-Agent", "originator", "version", "OpenAI-Beta", "ChatGPT-Account-ID"} {
+		assert.True(t, codexPluginHeaderAllowed(name), name)
+	}
+	for _, name := range []string{
+		"", " ", "Upgrade", "Connection", "Host", "Content-Length", "Content-Type", "Cookie",
+		"Authorization", "Origin", "Keep-Alive", "TE", "Proxy-Authorization",
+		"Sec-WebSocket-Key", "Sec-WebSocket-Version", "sec-websocket.protocol",
+	} {
+		assert.False(t, codexPluginHeaderAllowed(name), name)
+	}
+}

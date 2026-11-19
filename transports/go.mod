@@ -19,6 +19,7 @@ require (
 	github.com/mark3labs/mcp-go v1.5.0
 	github.com/maximhq/bifrost/core v1.15.2
 	github.com/maximhq/bifrost/framework v1.12.2
+	github.com/maximhq/bifrost/plugins/codexfingerprint v0.0.0
 	github.com/maximhq/bifrost/plugins/compat v0.5.6
 	github.com/maximhq/bifrost/plugins/governance v1.12.2
 	github.com/maximhq/bifrost/plugins/logging v1.12.2
@@ -247,6 +248,8 @@ require (
 )
 
 replace github.com/mark3labs/mcp-go => github.com/maximhq/mcp-go v0.0.0-20261102181017-b7da3bc145a1
+
+replace github.com/maximhq/bifrost/plugins/codexfingerprint => ../plugins/codexfingerprint
 
 replace github.com/maximhq/bifrost/plugins/safety => ../plugins/safety
 

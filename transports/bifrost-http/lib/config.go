@@ -51,6 +51,7 @@ import (
 	"github.com/maximhq/bifrost/framework/openapimcp"
 	plugins "github.com/maximhq/bifrost/framework/plugins"
 	"github.com/maximhq/bifrost/framework/vectorstore"
+	"github.com/maximhq/bifrost/plugins/codexfingerprint"
 	"github.com/maximhq/bifrost/plugins/compat"
 	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/plugins/logging"
@@ -151,6 +152,7 @@ var builtinPluginNames = []string{
 	otel.PluginName,
 	semanticcache.PluginName,
 	compat.PluginName,
+	codexfingerprint.PluginName,
 	maxim.PluginName,
 	routing.PluginName,
 }

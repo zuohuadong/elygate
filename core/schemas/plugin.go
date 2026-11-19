@@ -453,6 +453,21 @@ type LLMPlugin interface {
 	PostLLMHook(ctx *BifrostContext, resp *BifrostResponse, bifrostErr *BifrostError) (*BifrostResponse, *BifrostError, error)
 }
 
+// CodexHandshakeFingerprint is an optional LLMPlugin capability the Codex
+// Responses WebSocket relay consults once per handshake, before it dials the
+// upstream. The returned headers are applied after the caller's own, so a plugin
+// can normalize the client identity the upstream sees (User-Agent, originator,
+// version, beta flags) without the caller being able to override it.
+//
+// The relay drops the headers it owns — the upgrade handshake, Host,
+// Content-Length, Authorization, Cookie and the Sec-WebSocket-* set — so a
+// plugin cannot take over the connection. An empty or nil map means "no
+// change", and the hook is never called for providers other than the ChatGPT
+// Codex lane.
+type CodexHandshakeFingerprint interface {
+	CodexHandshakeHeaders(ctx *BifrostContext) map[string]string
+}
+
 type MCPPlugin interface {
 	BasePlugin
 
