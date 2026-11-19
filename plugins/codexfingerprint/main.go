@@ -58,6 +58,12 @@ type Config struct {
 	Originator    string `json:"originator"`
 	Version       string `json:"version"`
 	WebsocketBeta string `json:"websocket_beta"`
+	// Headers adds or overrides any other identity header on the same two paths,
+	// for fields the four named options do not cover (session_id, conversation_id,
+	// ChatGPT-Account-ID, x-codex-* and so on). Names in reservedHeaders are
+	// refused: the relay owns the handshake and the caller's credentials, so a
+	// config cannot take them over.
+	Headers map[string]string `json:"headers"`
 }
 
 // Plugin implements schemas.LLMPlugin and schemas.CodexHandshakeFingerprint.
@@ -75,6 +81,13 @@ func Init(config *Config, logger schemas.Logger) (*Plugin, error) {
 		UserAgent:     DefaultUserAgent,
 		Originator:    DefaultOriginator,
 		WebsocketBeta: DefaultWebsocketBeta,
+	}
+	if config != nil && len(config.Headers) > 0 {
+		extra, err := normalizeExtraHeaders(config.Headers)
+		if err != nil {
+			return nil, err
+		}
+		resolved.Headers = extra
 	}
 	if config != nil {
 		// Refuse a control character before trimming: a value that only becomes safe
@@ -109,11 +122,12 @@ func (p *Plugin) GetName() string { return PluginName }
 // GetPluginMetadata describes the plugin for the panel.
 func (p *Plugin) GetPluginMetadata() schemas.PluginMetadata {
 	return schemas.PluginMetadata{
-		Description:   "Normalizes the Codex client identity (User-Agent, originator, version, beta flag) on ChatGPT Codex upstream traffic.",
-		DescriptionZh: "在 ChatGPT Codex 上游流量上统一 Codex 客户端标识（User-Agent、originator、版本与 beta 标记）。",
+		Description:   "Normalizes the Codex client identity on ChatGPT Codex upstream traffic, including any extra identity header the operator configures.",
+		DescriptionZh: "在 ChatGPT Codex 上游流量上统一 Codex 客户端标识，并可追加任意身份头配置。",
 		Features: []string{
 			"Rewrites the Responses WebSocket handshake identity",
 			"Rewrites the HTTP passthrough identity headers",
+			"Adds or overrides any other identity header via `headers`",
 			"Leaves credentials, tokens, TLS and every other provider untouched",
 		},
 	}
@@ -169,7 +183,54 @@ func (p *Plugin) headers() map[string]string {
 	if p.config.WebsocketBeta != "" {
 		headers[headerOpenAIBeta] = p.config.WebsocketBeta
 	}
+	// Configured extras win over the named options, so an operator can override the
+	// user_agent shortcut from one place without editing both.
+	for name, value := range p.config.Headers {
+		headers[name] = value
+	}
 	return headers
+}
+
+// reservedHeaders are the handshake and credential headers a config may not set: the relay
+// owns the upgrade, and the caller's own token, cookies and host must keep authenticating.
+var reservedHeaders = map[string]struct{}{
+	"upgrade": {}, "connection": {}, "host": {}, "content-length": {}, "content-type": {},
+	"transfer-encoding": {}, "te": {}, "trailer": {}, "keep-alive": {}, "cookie": {},
+	"authorization": {}, "proxy-authorization": {}, "proxy-authenticate": {}, "origin": {},
+	"sec-websocket-key": {}, "sec-websocket-version": {}, "sec-websocket-extensions": {},
+	"sec-websocket-protocol": {}, "sec-websocket-accept": {},
+}
+
+// normalizeExtraHeaders trims and validates the operator's extra identity headers. A reserved
+// name, an empty name/value or a control character fails the load rather than being dropped:
+// a config that cannot apply is a mistake the operator needs to see.
+func normalizeExtraHeaders(raw map[string]string) (map[string]string, error) {
+	normalized := make(map[string]string, len(raw))
+	for name, value := range raw {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			return nil, fmt.Errorf("headers contains an empty header name")
+		}
+		lower := strings.ToLower(name)
+		if strings.HasPrefix(lower, "sec-websocket-") {
+			return nil, fmt.Errorf("headers may not set %q: the relay owns the handshake", name)
+		}
+		if _, reserved := reservedHeaders[lower]; reserved {
+			return nil, fmt.Errorf("headers may not set %q: the relay owns it", name)
+		}
+		value = strings.TrimSpace(value)
+		if value == "" {
+			return nil, fmt.Errorf("headers[%s] is empty", name)
+		}
+		if strings.ContainsFunc(name, func(r rune) bool { return r < 0x20 || r == 0x7f || r == ':' }) {
+			return nil, fmt.Errorf("headers contains an invalid header name")
+		}
+		if strings.ContainsFunc(value, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
+			return nil, fmt.Errorf("headers[%s] contains a control character", name)
+		}
+		normalized[name] = value
+	}
+	return normalized, nil
 }
 
 // isCodexPassthrough reports whether req is a passthrough turn bound for the

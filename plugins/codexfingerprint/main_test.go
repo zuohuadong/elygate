@@ -118,3 +118,49 @@ func TestPostLLMHookAndMetadata(t *testing.T) {
 	assert.NoError(t, plugin.Cleanup())
 	assert.Contains(t, plugin.GetPluginMetadata().DescriptionZh, "Codex")
 }
+
+func TestExtraIdentityHeadersReachBothPaths(t *testing.T) {
+	plugin := newTestPlugin(t, &Config{Headers: map[string]string{
+		"session_id":          "s-1",
+		"conversation_id":     "c-1",
+		"ChatGPT-Account-ID":  "acct_1",
+		" x-codex-client-ver": "0.149.1",
+	}})
+	headers := plugin.CodexHandshakeHeaders(nil)
+	assert.Equal(t, "s-1", headers["session_id"])
+	assert.Equal(t, "c-1", headers["conversation_id"])
+	assert.Equal(t, "acct_1", headers["ChatGPT-Account-ID"])
+	assert.Equal(t, "0.149.1", headers["x-codex-client-ver"], "names and values are trimmed")
+
+	ctx := schemas.NewBifrostContext(nil, schemas.NoDeadline)
+	_, _, err := plugin.PreLLMHook(ctx, codexRequest(t, "https://chatgpt.com"))
+	require.NoError(t, err)
+	extra := ctx.Value(schemas.BifrostContextKeyExtraHeaders).(map[string][]string)
+	assert.Equal(t, []string{"s-1"}, extra["session_id"])
+	assert.Equal(t, []string{"0.149.1"}, extra["x-codex-client-ver"])
+}
+
+func TestExtraHeadersOverrideTheNamedOptions(t *testing.T) {
+	plugin := newTestPlugin(t, &Config{UserAgent: "codex_cli_rs/1.0.0", Headers: map[string]string{"User-Agent": "codex_cli_rs/2.0.0"}})
+	assert.Equal(t, "codex_cli_rs/2.0.0", plugin.CodexHandshakeHeaders(nil)[headerUserAgent])
+}
+
+func TestExtraHeadersRefuseTheHeadersTheRelayOwns(t *testing.T) {
+	for name, config := range map[string]*Config{
+		"authorization":    {Headers: map[string]string{"Authorization": "Bearer x"}},
+		"cookie":           {Headers: map[string]string{"cookie": "a=b"}},
+		"host":             {Headers: map[string]string{"Host": "evil.test"}},
+		"upgrade":          {Headers: map[string]string{"Upgrade": "websocket"}},
+		"connection":       {Headers: map[string]string{"Connection": "close"}},
+		"content-length":   {Headers: map[string]string{"Content-Length": "1"}},
+		"sec-websocket":    {Headers: map[string]string{"Sec-WebSocket-Key": "k"}},
+		"origin":           {Headers: map[string]string{"Origin": "https://evil.test"}},
+		"empty value":      {Headers: map[string]string{"session_id": "  "}},
+		"empty name":       {Headers: map[string]string{" ": "v"}},
+		"name with colon":  {Headers: map[string]string{"X-Bad:Name": "v"}},
+		"newline in value": {Headers: map[string]string{"session_id": "a\r\nX-Injected: 1"}},
+	} {
+		_, err := Init(config, bifrost.NewDefaultLogger(schemas.LogLevelError))
+		require.Error(t, err, name)
+	}
+}
