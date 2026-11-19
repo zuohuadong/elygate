@@ -5,16 +5,30 @@ contracts and capability boundaries are documented in [PARITY.md](PARITY.md).
 
 ## SVAdmin Dependencies
 
-Versions verified against the npm `latest` tags on 2026-10-31:
+Versions verified against the npm `latest` tags on 2026-11-19:
 
 | Package | Version |
 | --- | --- |
-| `@svadmin/core` | `0.67.0` |
-| `@svadmin/ui` | `0.102.0` |
+| `@svadmin/core` | `0.84.2` |
+| `@svadmin/ui` | `0.137.2` |
 
-The UI peer dependency requires `@svadmin/core ^0.67.0`. Both packages share
+The UI peer dependency requires `@svadmin/core ^0.84.2`. Both packages share
 the panel's Svelte and TanStack Query instances; keep the Vite dependency
 optimization exclusions when upgrading.
+
+The 0.137 UI package declares new optional peers for media and editor
+components (vidstack, dashjs, hls.js, the codemirror languages,
+svelte-jsoneditor, qrcode, `@svadmin/editor`). The panel imports none of the
+components that use them, so they stay uninstalled; adding one means installing
+its peer at the range the installed package declares. `isomorphic-dompurify`
+stays at 3.23.0 for the panel's own DocsHubPage sanitizer — no installed UI
+component imports it, so the UI package's 4.x peer does not apply.
+
+`@svadmin/core` 0.84.2 / `@svadmin/ui` 0.137.2 keep every export the panel
+imports: `svelte-check`, the frozen install, the unit suite and the production
+build pass unchanged. The only panel-side change the upgrade needed was
+`KEY_ADVANCED_FIELDS` gaining `github_copilot_key_config`, so the provider key
+config upstream now documents survives edit and revalidation.
 
 The published UI package now contains its build version in `AboutSettings`.
 The earlier localization, resource visibility, search, shortcut, logo and

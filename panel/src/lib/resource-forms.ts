@@ -27,6 +27,7 @@ const KEY_ADVANCED_FIELDS = [
 	'sgl_key_config',
 	'databricks_key_config',
 	'cloudflare_key_config',
+	'github_copilot_key_config',
 	'oauth_key_config',
 	'use_for_batch_api',
 	'use_anthropic_endpoints',

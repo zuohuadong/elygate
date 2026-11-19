@@ -610,7 +610,7 @@ esac
 	);
 
 	test.each([
-		{ name: 'default', requested: '', expected: 'go1.27.3' },
+		{ name: 'default', requested: '', expected: 'go1.27.4' },
 		{ name: 'automatic override', requested: 'auto', expected: 'auto' },
 		{ name: 'explicit override', requested: 'go1.27.4', expected: 'go1.27.4' },
 	])('local Go wrapper respects the module toolchain: $name', async ({ requested, expected }) => {
@@ -632,7 +632,7 @@ esac
 			expect(status).toBe(0);
 			expect(stdout).toBe(`${expected}\nversion\n`);
 			const coreModule = await Bun.file(new URL('../../../core/go.mod', import.meta.url)).text();
-			expect(coreModule).toMatch(/^go 1\.27\.3$/m);
+			expect(coreModule).toMatch(/^go 1\.27\.4$/m);
 		} finally {
 			rmSync(workspace, { recursive: true, force: true });
 		}
@@ -647,7 +647,7 @@ esac
 		const workspaceIndex = steps.findIndex((step: { name?: string }) => step.name === 'Initialize Go workspace');
 		const testIndex = steps.findIndex((step: { name?: string }) => step.name === 'Run API contracts');
 		expect(setupIndex).toBeGreaterThan(0);
-		expect(steps[setupIndex].with['go-version']).toBe('1.27.3');
+		expect(steps[setupIndex].with['go-version']).toBe('1.27.4');
 		expect(workspaceIndex).toBeGreaterThan(setupIndex);
 		expect(steps[workspaceIndex].run).toBe('source ./.github/workflows/scripts/setup-go-workspace.sh');
 		expect(testIndex).toBeGreaterThan(workspaceIndex);

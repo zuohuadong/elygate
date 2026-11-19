@@ -9,11 +9,25 @@ Bifrost `ui/`. This matrix records the backend API contract consumed by the
 independent panel; it does not create a source-level parity obligation with the
 upstream UI.
 
-## SVAdmin 0.102.0 migration boundary
+## SVAdmin 0.137.2 migration boundary
 
-- On 2026-10-31 the panel moved from `@svadmin/core` 0.66.2 /
-  `@svadmin/ui` 0.96.1 to the published `0.67.0` / `0.102.0` pair. The UI
-  peer range was checked against the installed core package before editing.
+- On 2026-11-19 the panel moved from `@svadmin/core` 0.67.0 /
+  `@svadmin/ui` 0.102.0 to the published `0.84.2` / `0.137.2` pair (npm
+  `latest` at that date). The UI peer range was checked against the installed
+  core package before editing.
+- The upgrade kept every panel import: no component was removed or renamed out
+  of the exports the panel uses, so the migration touched no page. The one
+  panel change is `KEY_ADVANCED_FIELDS` gaining `github_copilot_key_config`,
+  which the installed-package contract test derives from
+  `docs/openapi/openapi.json`; without it a newly documented provider key
+  config would be dropped when a key is edited or revalidated.
+- The UI package's new optional peers (media players, codemirror languages,
+  `svelte-jsoneditor`, `qrcode`, `@svadmin/editor`) stay uninstalled because no
+  used component imports them. `isomorphic-dompurify` stays at 3.23.0 for the
+  panel's own sanitizer; no installed UI component imports it.
+- The local Go wrapper (`scripts/go-local.sh`) and `panel-tests.yml` now pin
+  Go 1.27.4, matching the `core/go.mod` directive the toolchain contract test
+  reads.
 - The local `@svadmin/ui` build-version patch was removed because the published
   package now owns the stamped `AboutSettings` version. No local patch remains
   for the migrated UI package.
@@ -23,12 +37,13 @@ upstream UI.
   `ListPagination` components where their contracts fit. Elygate form
   serialization, redacted credential handling, JSON editing, stale-response
   guards and backend pagination remain local behavior.
-- Migration coverage includes installed-package contract tests, focused
-  field/config/resource regressions, frozen dependency installation,
-  `svelte-check`, isolated Vite production build, and the fixture browser suite
-  `tests/svadmin-migration.browser.mjs`. The browser suite covers 64 checks
-  across 1440x1000, 375x812 and 812x375 light/dark states, with zero page
-  errors, three fixture-only config writes and no real backend writes.
+- Migration coverage includes installed-package contract tests (546 pass),
+  focused field/config/resource regressions, the API proxy integration test,
+  frozen dependency installation, `svelte-check`, isolated Vite production
+  build, and the fixture browser suite `tests/svadmin-migration.browser.mjs`
+  (64 checks, `PASS_SCOPED`, across 1440x1000, 375x812 and 812x375 light/dark
+  states, zero page errors, three fixture-only config writes and no real
+  backend writes).
 - This is local panel evidence only. It does not prove live backend
   compatibility, external provider behavior, production deployment or release
   acceptance.
