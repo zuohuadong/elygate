@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -3330,7 +3331,7 @@ func (m *MCPManager) connectToMCPClientWithin(dialCtx, requestCtx context.Contex
 			initRetryConfig,
 			m.logger,
 		); initErr != nil {
-			return nil, fmt.Errorf("failed to initialize MCP client: %w", initErr)
+			return nil, stdioInitializeError(config.ConnectionType, initErr)
 		}
 		m.logger.Debug("%s [%s] Client initialized successfully", MCPLogPrefix, config.Name)
 
@@ -3993,6 +3994,48 @@ func (m *MCPManager) createHTTPConnection(ctx context.Context, config *schemas.M
 	return client.NewClient(httpTransport, manualInputRoundTrips), connectionInfo, nil
 }
 
+// preflightStdioCommand reports a stdio client whose command cannot be
+// resolved, and is the only pre-spawn check: an argument is not inspected.
+//
+// A command that is missing or is a directory fails the same way on every
+// attempt, so it is classified as a permanent misconfiguration here instead of
+// after a 30s initialize timeout. Arguments are left alone on purpose: the entry
+// script of a container runner or a wrapper exists only on the other side of a
+// boundary this process cannot see, and an option value (bash --rcfile, node
+// --env-file-if-exists) can legitimately name a path that does not exist. Those
+// configurations work, so refusing them before spawn would break them.
+func preflightStdioCommand(cmd string, clientName string) error {
+	if strings.ContainsRune(cmd, os.PathSeparator) {
+		info, err := os.Stat(cmd)
+		switch {
+		case err != nil:
+			return fmt.Errorf("stdio command %q for MCP client %s is not reachable: %w", cmd, clientName, err)
+		case info.IsDir():
+			return fmt.Errorf("stdio command %q for MCP client %s is a directory", cmd, clientName)
+		}
+		return nil
+	}
+	if _, err := exec.LookPath(cmd); err != nil {
+		return fmt.Errorf("stdio command %q for MCP client %s was not found on the service PATH: %w", cmd, clientName, err)
+	}
+	return nil
+}
+
+// stdioInitializeError wraps an initialize failure, adding the stdio start hint
+// for a stdio client whose child produced no handshake answer.
+func stdioInitializeError(connType schemas.MCPConnectionType, initErr error) error {
+	if connType != schemas.MCPConnectionTypeSTDIO {
+		return fmt.Errorf("failed to initialize MCP client: %w", initErr)
+	}
+	return fmt.Errorf("failed to initialize MCP client: %w%s", initErr, stdioStartHint)
+}
+
+// stdioStartHint is appended to a failed stdio initialization. The transport
+// reports a closed pipe when the child exits before the handshake answers, and
+// the child's own stderr and exit status are not part of that error, so the
+// message points at the causes that produce it.
+const stdioStartHint = " (the command started but did not complete the MCP handshake; check the arguments, that the script is readable by the service user, and that a unit sandbox such as PrivateTmp, ProtectHome or ProtectSystem is not hiding its path)"
+
 // createSTDIOConnection creates a STDIO-based MCP client connection without holding locks.
 // If overrides is non-nil with a populated StdioCommand/StdioArgs, those replace the config values.
 func (m *MCPManager) createSTDIOConnection(_ context.Context, config *schemas.MCPClientConfig, overrides *schemas.BifrostMCPConnectRequest) (*client.Client, *schemas.MCPClientConnectionInfo, error) {
@@ -4032,6 +4075,12 @@ func (m *MCPManager) createSTDIOConnection(_ context.Context, config *schemas.MC
 		if os.Getenv(envName) == "" {
 			return nil, nil, misconfiguredError{fmt.Errorf("environment variable %s is not set for MCP client %s", envName, config.Name)}
 		}
+	}
+
+	// Refuse an unresolvable command before spawning. Without this a missing
+	// binary only surfaces when the initialize handshake times out.
+	if err := preflightStdioCommand(cmd, config.Name); err != nil {
+		return nil, nil, misconfiguredError{err}
 	}
 
 	// Create STDIO transport

@@ -201,7 +201,10 @@ func TestParseToolCallNamesFilter(t *testing.T) {
 	t.Run("histogram filters honour it", func(t *testing.T) {
 		ctx := &fasthttp.RequestCtx{}
 		ctx.QueryArgs().Set("tool_call_names", "search")
-		filters := parseHistogramFilters(ctx)
+		filters, err := parseHistogramFilters(ctx)
+		if err != nil {
+			t.Fatalf("parse histogram filters: %v", err)
+		}
 		if got, want := filters.ToolCallNames, []string{"search"}; !reflect.DeepEqual(got, want) {
 			t.Fatalf("histogram tool call names = %#v, want %#v", got, want)
 		}
@@ -251,7 +254,10 @@ func TestParseMetadataFilters(t *testing.T) {
 	t.Run("histogram filters honour it", func(t *testing.T) {
 		ctx := &fasthttp.RequestCtx{}
 		ctx.Request.SetRequestURI(`/api/logs/histogram?metadata_env=%5B%22prod%22%2C%22staging%22%5D`)
-		filters := parseHistogramFilters(ctx)
+		filters, err := parseHistogramFilters(ctx)
+		if err != nil {
+			t.Fatalf("parse histogram filters: %v", err)
+		}
 		if got, want := map[string][]string(filters.MetadataFilters), map[string][]string{"env": {"prod", "staging"}}; !reflect.DeepEqual(got, want) {
 			t.Fatalf("histogram metadata filters = %#v, want %#v", got, want)
 		}
@@ -306,7 +312,10 @@ func TestParseGuardrailFilters(t *testing.T) {
 	t.Run("histogram filters honour it", func(t *testing.T) {
 		ctx := &fasthttp.RequestCtx{}
 		ctx.QueryArgs().Set("guardrail_outcomes", "blocked")
-		filters := parseHistogramFilters(ctx)
+		filters, err := parseHistogramFilters(ctx)
+		if err != nil {
+			t.Fatalf("parse histogram filters: %v", err)
+		}
 		if got, want := filters.GuardrailOutcomes, []string{"blocked"}; !reflect.DeepEqual(got, want) {
 			t.Fatalf("histogram guardrail outcomes = %#v, want %#v", got, want)
 		}
@@ -322,16 +331,24 @@ func TestParseTopicIDsFilter(t *testing.T) {
 	want := []string{"topic-a", "topic-b"}
 
 	filters := &logstore.SearchFilters{}
-	parseTopicIDsFilter(ctx, filters)
+	if err := parseTopicIDsFilter(ctx, filters); err != nil {
+		t.Fatalf("parse topic ids: %v", err)
+	}
 	if !reflect.DeepEqual(filters.TopicIDs, want) {
 		t.Fatalf("topic ids = %#v, want %#v", filters.TopicIDs, want)
 	}
-	if got := parseHistogramFilters(ctx).TopicIDs; !reflect.DeepEqual(got, want) {
+	histogramFilters, err := parseHistogramFilters(ctx)
+	if err != nil {
+		t.Fatalf("parse histogram filters: %v", err)
+	}
+	if got := histogramFilters.TopicIDs; !reflect.DeepEqual(got, want) {
 		t.Fatalf("histogram topic ids = %#v, want %#v", got, want)
 	}
 
 	kept := &logstore.SearchFilters{TopicIDs: []string{"topic-a"}}
-	parseTopicIDsFilter(&fasthttp.RequestCtx{}, kept)
+	if err := parseTopicIDsFilter(&fasthttp.RequestCtx{}, kept); err != nil {
+		t.Fatalf("parse topic ids: %v", err)
+	}
 	if !reflect.DeepEqual(kept.TopicIDs, []string{"topic-a"}) {
 		t.Fatalf("an absent parameter must leave the filter alone, got %#v", kept.TopicIDs)
 	}
@@ -407,8 +424,8 @@ func TestLogsRoutesRejectTopicIDsNamingNoTopic(t *testing.T) {
 	if mgr.searched != nil || mgr.counted != nil || mgr.histogrammed != nil {
 		t.Fatalf("the store was queried: searched %#v, counted %#v, histogrammed %#v", mgr.searched, mgr.counted, mgr.histogrammed)
 	}
-	if !parseTopicIDsFilter(&fasthttp.RequestCtx{}, &logstore.SearchFilters{}) {
-		t.Fatal("an absent topic_ids must be accepted")
+	if err := parseTopicIDsFilter(&fasthttp.RequestCtx{}, &logstore.SearchFilters{}); err != nil {
+		t.Fatalf("an absent topic_ids must be accepted, got %v", err)
 	}
 }
 
@@ -986,7 +1003,8 @@ func TestParseHistogramFiltersResolvesCalendarPeriodInTimezone(t *testing.T) {
 	ctx := &fasthttp.RequestCtx{}
 	ctx.QueryArgs().Set("period", "this_month")
 	ctx.QueryArgs().Set("timezone", "America/New_York")
-	filters := parseHistogramFilters(ctx)
+	filters, err := parseHistogramFilters(ctx)
+	require.NoError(t, err)
 
 	loc, err := time.LoadLocation("America/New_York")
 	require.NoError(t, err)
@@ -1902,7 +1920,7 @@ func TestCorrelationFilterParsing(t *testing.T) {
 	if llm.SessionID != "session-1" || llm.AgentCorrelationID != "agent-1" || !reflect.DeepEqual(llm.AgentNames, []string{"library-research", "code-reviewer"}) {
 		t.Fatalf("lost LLM correlation filters: %+v", llm)
 	}
-	if got := parseHistogramFilters(&ctx); got.SessionID != "session-1" || got.AgentCorrelationID != "agent-1" || !reflect.DeepEqual(got.AgentNames, llm.AgentNames) {
+	if got, err := parseHistogramFilters(&ctx); err != nil || got.SessionID != "session-1" || got.AgentCorrelationID != "agent-1" || !reflect.DeepEqual(got.AgentNames, llm.AgentNames) {
 		t.Fatalf("lost LLM histogram correlation filters: %+v", got)
 	}
 
@@ -2566,4 +2584,453 @@ func TestFilterDataCacheSingleFlightKeepsNothingIdle(t *testing.T) {
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
 	require.Len(t, cache.builds, 1, "only the key still held keeps a lock")
+}
+
+// bucketSizeLogManager records the bucket width each histogram route asks the
+// store for, so the shared bucket_size contract can be checked end to end.
+type bucketSizeLogManager struct {
+	loggingplugin.LogManager
+	histogram int64
+	token     int64
+	cost      int64
+}
+
+func (m *bucketSizeLogManager) GetHistogram(_ context.Context, _ *logstore.SearchFilters, size int64) (*logstore.HistogramResult, error) {
+	m.histogram = size
+	return &logstore.HistogramResult{}, nil
+}
+
+func (m *bucketSizeLogManager) GetTokenHistogram(_ context.Context, _ *logstore.SearchFilters, size int64) (*logstore.TokenHistogramResult, error) {
+	m.token = size
+	return &logstore.TokenHistogramResult{}, nil
+}
+
+func (m *bucketSizeLogManager) GetCostHistogram(_ context.Context, _ *logstore.SearchFilters, size int64) (*logstore.CostHistogramResult, error) {
+	m.cost = size
+	return &logstore.CostHistogramResult{}, nil
+}
+
+// bucketSizeFamilyLogManager records the bucket width passed to any of the
+// breakdown histograms and answers an empty result.
+type bucketSizeFamilyLogManager struct {
+	loggingplugin.LogManager
+	last int64
+}
+
+func (m *bucketSizeFamilyLogManager) record(size int64) { m.last = size }
+
+func (m *bucketSizeFamilyLogManager) GetLatencyHistogram(_ context.Context, _ *logstore.SearchFilters, size int64) (*logstore.LatencyHistogramResult, error) {
+	m.record(size)
+	return &logstore.LatencyHistogramResult{}, nil
+}
+
+func (m *bucketSizeFamilyLogManager) GetModelHistogram(_ context.Context, _ *logstore.SearchFilters, size int64) (*logstore.ModelHistogramResult, error) {
+	m.record(size)
+	return &logstore.ModelHistogramResult{}, nil
+}
+
+func (m *bucketSizeFamilyLogManager) GetThroughputHistogram(_ context.Context, _ *logstore.SearchFilters, size int64) (*logstore.ThroughputHistogramResult, error) {
+	m.record(size)
+	return &logstore.ThroughputHistogramResult{}, nil
+}
+
+func (m *bucketSizeFamilyLogManager) GetProviderCostHistogram(_ context.Context, _ *logstore.SearchFilters, size int64) (*logstore.ProviderCostHistogramResult, error) {
+	m.record(size)
+	return &logstore.ProviderCostHistogramResult{}, nil
+}
+
+func (m *bucketSizeFamilyLogManager) GetProviderTokenHistogram(_ context.Context, _ *logstore.SearchFilters, size int64) (*logstore.ProviderTokenHistogramResult, error) {
+	m.record(size)
+	return &logstore.ProviderTokenHistogramResult{}, nil
+}
+
+func (m *bucketSizeFamilyLogManager) GetProviderLatencyHistogram(_ context.Context, _ *logstore.SearchFilters, size int64) (*logstore.ProviderLatencyHistogramResult, error) {
+	m.record(size)
+	return &logstore.ProviderLatencyHistogramResult{}, nil
+}
+
+func (m *bucketSizeFamilyLogManager) GetProviderThroughputHistogram(_ context.Context, _ *logstore.SearchFilters, size int64) (*logstore.ProviderThroughputHistogramResult, error) {
+	m.record(size)
+	return &logstore.ProviderThroughputHistogramResult{}, nil
+}
+
+func (m *bucketSizeFamilyLogManager) GetDimensionCostHistogram(_ context.Context, _ *logstore.SearchFilters, size int64, _ logstore.HistogramDimension) (*logstore.DimensionCostHistogramResult, error) {
+	m.record(size)
+	return &logstore.DimensionCostHistogramResult{}, nil
+}
+
+func (m *bucketSizeFamilyLogManager) GetDimensionTokenHistogram(_ context.Context, _ *logstore.SearchFilters, size int64, _ logstore.HistogramDimension) (*logstore.DimensionTokenHistogramResult, error) {
+	m.record(size)
+	return &logstore.DimensionTokenHistogramResult{}, nil
+}
+
+func (m *bucketSizeFamilyLogManager) GetDimensionLatencyHistogram(_ context.Context, _ *logstore.SearchFilters, size int64, _ logstore.HistogramDimension) (*logstore.DimensionLatencyHistogramResult, error) {
+	m.record(size)
+	return &logstore.DimensionLatencyHistogramResult{}, nil
+}
+
+// TestHistogramRoutesHonourExplicitBucketSize pins the shared bucket_size
+// contract. Only /histogram/cost used to read the parameter, so an explicit
+// width silently produced a different resolution on every other chart.
+func TestHistogramRoutesHonourExplicitBucketSize(t *testing.T) {
+	mgr := &bucketSizeLogManager{}
+	h := &LoggingHandler{logManager: mgr, redactedKeysResolver: noRedactedKeys{}, config: &lib.Config{ClientConfig: &configstore.ClientConfig{}}}
+	window := func(ctx *fasthttp.RequestCtx, size string) {
+		ctx.QueryArgs().Set("start_time", "2026-01-01T00:00:00Z")
+		ctx.QueryArgs().Set("end_time", "2026-01-02T00:00:00Z")
+		ctx.QueryArgs().Set("bucket_size", size)
+	}
+
+	ctx := &fasthttp.RequestCtx{}
+	window(ctx, "60")
+	h.getLogsHistogram(ctx)
+	require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	require.EqualValues(t, 60, mgr.histogram, "GET /api/logs/histogram ignored bucket_size")
+
+	ctx = &fasthttp.RequestCtx{}
+	window(ctx, "300")
+	h.getLogsTokenHistogram(ctx)
+	require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	require.EqualValues(t, 300, mgr.token, "GET /api/logs/histogram/tokens ignored bucket_size")
+
+	ctx = &fasthttp.RequestCtx{}
+	window(ctx, "900")
+	h.getLogsCostHistogram(ctx)
+	require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	require.EqualValues(t, 900, mgr.cost, "GET /api/logs/histogram/cost ignored bucket_size")
+}
+
+// TestHistogramRoutesRejectMalformedBucketSize: the parameter is either honoured
+// or refused, never silently ignored, and every histogram route agrees on the
+// accepted format.
+func TestHistogramRoutesRejectMalformedBucketSize(t *testing.T) {
+	h := &LoggingHandler{logManager: &bucketSizeLogManager{}, redactedKeysResolver: noRedactedKeys{}, config: &lib.Config{ClientConfig: &configstore.ClientConfig{}}}
+	routes := map[string]fasthttp.RequestHandler{
+		"GET /api/logs/histogram":        h.getLogsHistogram,
+		"GET /api/logs/histogram/tokens": h.getLogsTokenHistogram,
+		"GET /api/logs/histogram/cost":   h.getLogsCostHistogram,
+	}
+	for name, route := range routes {
+		for _, size := range []string{"1h", "0", "7", "86401"} {
+			ctx := &fasthttp.RequestCtx{}
+			ctx.QueryArgs().Set("start_time", "2026-01-01T00:00:00Z")
+			ctx.QueryArgs().Set("end_time", "2026-01-02T00:00:00Z")
+			ctx.QueryArgs().Set("bucket_size", size)
+			route(ctx)
+			if ctx.Response.StatusCode() != fasthttp.StatusBadRequest {
+				t.Fatalf("%s accepted bucket_size=%q with %d: %s", name, size, ctx.Response.StatusCode(), ctx.Response.Body())
+			}
+		}
+	}
+}
+
+// TestLogsRoutesRejectMalformedTimeWindow pins that a malformed start_time or
+// end_time is a 400. The rows and stats routes used to drop it, answering with
+// every log instead of the requested window, which reads as a successful
+// (unfiltered) result.
+func TestLogsRoutesRejectMalformedTimeWindow(t *testing.T) {
+	mgr := &topicFilterLogManager{}
+	h := &LoggingHandler{logManager: mgr, redactedKeysResolver: noRedactedKeys{}, config: &lib.Config{ClientConfig: &configstore.ClientConfig{}}}
+	routes := map[string]fasthttp.RequestHandler{
+		"GET /api/logs":                  h.getLogs,
+		"GET /api/logs/stats":            h.getLogsStats,
+		"GET /api/logs/histogram":        h.getLogsHistogram,
+		"GET /api/logs/histogram/tokens": h.getLogsTokenHistogram,
+	}
+	for name, route := range routes {
+		for _, query := range []string{"start_time=1700000000", "end_time=yesterday", "start_time=2026-01-01"} {
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Request.SetRequestURI("/api/logs?" + query)
+			route(ctx)
+			if ctx.Response.StatusCode() != fasthttp.StatusBadRequest {
+				t.Fatalf("%s accepted %q with %d: %s", name, query, ctx.Response.StatusCode(), ctx.Response.Body())
+			}
+		}
+	}
+	if mgr.searched != nil || mgr.counted != nil || mgr.histogrammed != nil {
+		t.Fatalf("the store was queried with a malformed window: searched %#v counted %#v histogrammed %#v", mgr.searched, mgr.counted, mgr.histogrammed)
+	}
+}
+
+// TestHistogramRoutesHonourBucketSizeAcrossFamilies extends the bucket_size
+// contract to the provider and dimension breakdowns, which share the parsing but
+// have their own handlers.
+func TestHistogramRoutesHonourBucketSizeAcrossFamilies(t *testing.T) {
+	mgr := &bucketSizeFamilyLogManager{}
+	h := &LoggingHandler{logManager: mgr, redactedKeysResolver: noRedactedKeys{}, config: &lib.Config{ClientConfig: &configstore.ClientConfig{}}}
+	window := func(ctx *fasthttp.RequestCtx, size string) {
+		ctx.QueryArgs().Set("start_time", "2026-01-01T00:00:00Z")
+		ctx.QueryArgs().Set("end_time", "2026-01-02T00:00:00Z")
+		ctx.QueryArgs().Set("bucket_size", size)
+	}
+
+	for name, route := range map[string]fasthttp.RequestHandler{
+		"GET /api/logs/histogram/latency":                h.getLogsLatencyHistogram,
+		"GET /api/logs/histogram/models":                 h.getLogsModelHistogram,
+		"GET /api/logs/histogram/throughput":             h.getLogsThroughputHistogram,
+		"GET /api/logs/histogram/cost/by-provider":       h.getLogsProviderCostHistogram,
+		"GET /api/logs/histogram/tokens/by-provider":     h.getLogsProviderTokenHistogram,
+		"GET /api/logs/histogram/latency/by-provider":    h.getLogsProviderLatencyHistogram,
+		"GET /api/logs/histogram/throughput/by-provider": h.getLogsProviderThroughputHistogram,
+		"GET /api/logs/histogram/cost/by-dimension":      h.getLogsDimensionCostHistogram,
+		"GET /api/logs/histogram/tokens/by-dimension":    h.getLogsDimensionTokenHistogram,
+		"GET /api/logs/histogram/latency/by-dimension":   h.getLogsDimensionLatencyHistogram,
+	} {
+		mgr.last = 0
+		ctx := &fasthttp.RequestCtx{}
+		window(ctx, "600")
+		if strings.Contains(name, "by-dimension") {
+			ctx.QueryArgs().Set("dimension", "provider")
+		}
+		route(ctx)
+		require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), "%s: %s", name, ctx.Response.Body())
+		require.EqualValues(t, 600, mgr.last, "%s ignored bucket_size", name)
+	}
+}
+
+// TestDashboardHonoursBucketSizeBeforeQuerying pins that /api/logs/dashboard
+// reads the same bucket_size contract and rejects a bad value before touching
+// the store (the manager here panics if any sub-query runs).
+func TestDashboardHonoursBucketSizeBeforeQuerying(t *testing.T) {
+	h := &LoggingHandler{logManager: &topicFilterLogManager{}, redactedKeysResolver: noRedactedKeys{}, config: &lib.Config{ClientConfig: &configstore.ClientConfig{}}}
+	ctx := &fasthttp.RequestCtx{}
+	ctx.QueryArgs().Set("start_time", "2026-01-01T00:00:00Z")
+	ctx.QueryArgs().Set("end_time", "2026-01-02T00:00:00Z")
+	ctx.QueryArgs().Set("bucket_size", "1h")
+	h.getDashboard(ctx)
+	require.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	require.Contains(t, string(ctx.Response.Body()), "bucket_size")
+}
+
+// TestExplicitPeriodDoesNotExcuseAMalformedTimeArg pins the contract for the
+// combination of a valid period with a malformed start_time/end_time: the
+// malformed argument is refused instead of being silently overridden, so a
+// client that sends both learns its time filter was unusable.
+func TestExplicitPeriodDoesNotExcuseAMalformedTimeArg(t *testing.T) {
+	h := &LoggingHandler{logManager: &topicFilterLogManager{}, redactedKeysResolver: noRedactedKeys{}, config: &lib.Config{ClientConfig: &configstore.ClientConfig{}}}
+	routes := map[string]fasthttp.RequestHandler{
+		"GET /api/logs":           h.getLogs,
+		"GET /api/logs/histogram": h.getLogsHistogram,
+		"GET /api/logs/dashboard": h.getDashboard,
+	}
+	for name, route := range routes {
+		ctx := &fasthttp.RequestCtx{}
+		ctx.QueryArgs().Set("period", "24h")
+		ctx.QueryArgs().Set("start_time", "1700000000")
+		route(ctx)
+		require.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode(), "%s: %s", name, ctx.Response.Body())
+	}
+}
+
+// bucketSizeMCPLogManager records the bucket width of the MCP tool-log
+// histograms.
+type bucketSizeMCPLogManager struct {
+	loggingplugin.LogManager
+	last int64
+}
+
+func (m *bucketSizeMCPLogManager) record(size int64) { m.last = size }
+
+func (m *bucketSizeMCPLogManager) GetMCPHistogram(_ context.Context, _ logstore.MCPToolLogSearchFilters, size int64) (*logstore.MCPHistogramResult, error) {
+	m.record(size)
+	return &logstore.MCPHistogramResult{}, nil
+}
+
+func (m *bucketSizeMCPLogManager) GetMCPLatencyHistogram(_ context.Context, _ logstore.MCPToolLogSearchFilters, size int64) (*logstore.LatencyHistogramResult, error) {
+	m.record(size)
+	return &logstore.LatencyHistogramResult{}, nil
+}
+
+func (m *bucketSizeMCPLogManager) GetMCPCostHistogram(_ context.Context, _ logstore.MCPToolLogSearchFilters, size int64) (*logstore.MCPCostHistogramResult, error) {
+	m.record(size)
+	return &logstore.MCPCostHistogramResult{}, nil
+}
+
+// TestMCPHistogramRoutesHonourBucketSize keeps the MCP tool-log metrics on the
+// same bucket_size contract as the LLM log charts.
+func TestMCPHistogramRoutesHonourBucketSize(t *testing.T) {
+	mgr := &bucketSizeMCPLogManager{}
+	h := &LoggingHandler{logManager: mgr, redactedKeysResolver: noRedactedKeys{}, config: &lib.Config{ClientConfig: &configstore.ClientConfig{}}}
+	routes := map[string]fasthttp.RequestHandler{
+		"GET /api/mcp-logs/histogram":         h.getMCPHistogram,
+		"GET /api/mcp-logs/histogram/latency": h.getMCPLatencyHistogram,
+		"GET /api/mcp-logs/histogram/cost":    h.getMCPCostHistogram,
+	}
+	for name, route := range routes {
+		mgr.last = 0
+		ctx := &fasthttp.RequestCtx{}
+		ctx.QueryArgs().Set("start_time", "2026-01-01T00:00:00Z")
+		ctx.QueryArgs().Set("end_time", "2026-01-02T00:00:00Z")
+		ctx.QueryArgs().Set("bucket_size", "1800")
+		route(ctx)
+		require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), "%s: %s", name, ctx.Response.Body())
+		require.EqualValues(t, 1800, mgr.last, "%s ignored bucket_size", name)
+
+		ctx = &fasthttp.RequestCtx{}
+		ctx.QueryArgs().Set("start_time", "2026-01-01T00:00:00Z")
+		ctx.QueryArgs().Set("end_time", "2026-01-02T00:00:00Z")
+		ctx.QueryArgs().Set("bucket_size", "1h")
+		route(ctx)
+		require.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode(), "%s accepted bucket_size=1h", name)
+	}
+}
+
+// dashboardBucketLogManager records every bucket width the dashboard passes to a
+// sub-query, so one explicit bucket_size can be checked across the whole payload.
+type dashboardBucketLogManager struct {
+	loggingplugin.LogManager
+	sizes []int64
+	stats int
+}
+
+func (m *dashboardBucketLogManager) record(size int64) { m.sizes = append(m.sizes, size) }
+
+func (m *dashboardBucketLogManager) GetStats(_ context.Context, _ *logstore.SearchFilters) (*logstore.SearchStats, error) {
+	m.stats++
+	return &logstore.SearchStats{}, nil
+}
+
+func (m *dashboardBucketLogManager) GetHistogram(_ context.Context, _ *logstore.SearchFilters, size int64) (*logstore.HistogramResult, error) {
+	m.record(size)
+	return &logstore.HistogramResult{}, nil
+}
+
+func (m *dashboardBucketLogManager) GetTokenHistogram(_ context.Context, _ *logstore.SearchFilters, size int64) (*logstore.TokenHistogramResult, error) {
+	m.record(size)
+	return &logstore.TokenHistogramResult{}, nil
+}
+
+func (m *dashboardBucketLogManager) GetCostHistogram(_ context.Context, _ *logstore.SearchFilters, size int64) (*logstore.CostHistogramResult, error) {
+	m.record(size)
+	return &logstore.CostHistogramResult{}, nil
+}
+
+func (m *dashboardBucketLogManager) GetLatencyHistogram(_ context.Context, _ *logstore.SearchFilters, size int64) (*logstore.LatencyHistogramResult, error) {
+	m.record(size)
+	return &logstore.LatencyHistogramResult{}, nil
+}
+
+func (m *dashboardBucketLogManager) GetThroughputHistogram(_ context.Context, _ *logstore.SearchFilters, size int64) (*logstore.ThroughputHistogramResult, error) {
+	m.record(size)
+	return &logstore.ThroughputHistogramResult{}, nil
+}
+
+func (m *dashboardBucketLogManager) GetModelHistogram(_ context.Context, _ *logstore.SearchFilters, size int64) (*logstore.ModelHistogramResult, error) {
+	m.record(size)
+	return &logstore.ModelHistogramResult{}, nil
+}
+
+func (m *dashboardBucketLogManager) GetProviderCostHistogram(_ context.Context, _ *logstore.SearchFilters, size int64) (*logstore.ProviderCostHistogramResult, error) {
+	m.record(size)
+	return &logstore.ProviderCostHistogramResult{}, nil
+}
+
+func (m *dashboardBucketLogManager) GetProviderTokenHistogram(_ context.Context, _ *logstore.SearchFilters, size int64) (*logstore.ProviderTokenHistogramResult, error) {
+	m.record(size)
+	return &logstore.ProviderTokenHistogramResult{}, nil
+}
+
+func (m *dashboardBucketLogManager) GetProviderLatencyHistogram(_ context.Context, _ *logstore.SearchFilters, size int64) (*logstore.ProviderLatencyHistogramResult, error) {
+	m.record(size)
+	return &logstore.ProviderLatencyHistogramResult{}, nil
+}
+
+func (m *dashboardBucketLogManager) GetProviderThroughputHistogram(_ context.Context, _ *logstore.SearchFilters, size int64) (*logstore.ProviderThroughputHistogramResult, error) {
+	m.record(size)
+	return &logstore.ProviderThroughputHistogramResult{}, nil
+}
+
+func (m *dashboardBucketLogManager) GetModelRankings(_ context.Context, _ *logstore.SearchFilters) (*logstore.ModelRankingResult, error) {
+	return &logstore.ModelRankingResult{}, nil
+}
+
+func (m *dashboardBucketLogManager) GetDimensionRankings(_ context.Context, _ *logstore.SearchFilters, _ logstore.RankingDimension) (*logstore.DimensionRankingResult, error) {
+	return &logstore.DimensionRankingResult{}, nil
+}
+
+func (m *dashboardBucketLogManager) GetMCPHistogram(_ context.Context, _ logstore.MCPToolLogSearchFilters, size int64) (*logstore.MCPHistogramResult, error) {
+	m.record(size)
+	return &logstore.MCPHistogramResult{}, nil
+}
+
+func (m *dashboardBucketLogManager) GetMCPCostHistogram(_ context.Context, _ logstore.MCPToolLogSearchFilters, size int64) (*logstore.MCPCostHistogramResult, error) {
+	m.record(size)
+	return &logstore.MCPCostHistogramResult{}, nil
+}
+
+func (m *dashboardBucketLogManager) GetMCPTopTools(_ context.Context, _ logstore.MCPToolLogSearchFilters, _ int) (*logstore.MCPTopToolsResult, error) {
+	return &logstore.MCPTopToolsResult{}, nil
+}
+
+// TestDashboardPropagatesOneExplicitBucketSizeToEverySubQuery: an explicit
+// bucket_size must reach every histogram in the dashboard payload, not just some
+// of them, so every section of the page shares one resolution.
+func TestDashboardPropagatesOneExplicitBucketSizeToEverySubQuery(t *testing.T) {
+	mgr := &dashboardBucketLogManager{}
+	h := &LoggingHandler{logManager: mgr, redactedKeysResolver: noRedactedKeys{}, config: &lib.Config{ClientConfig: &configstore.ClientConfig{}}}
+	ctx := &fasthttp.RequestCtx{}
+	req := fasthttp.AcquireRequest()
+	t.Cleanup(func() { fasthttp.ReleaseRequest(req) })
+	ctx.Init(req, &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12345}, nil)
+	ctx.QueryArgs().Set("start_time", "2026-01-01T00:00:00Z")
+	ctx.QueryArgs().Set("end_time", "2026-01-02T00:00:00Z")
+	ctx.QueryArgs().Set("bucket_size", "300")
+	h.getDashboard(ctx)
+
+	require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	require.GreaterOrEqual(t, mgr.stats, 1, "dashboard did not read stats")
+	require.NotEmpty(t, mgr.sizes, "dashboard passed no bucket size to any sub-query")
+	for _, size := range mgr.sizes {
+		require.EqualValues(t, 300, size, "a dashboard sub-query received a different bucket size: %v", mgr.sizes)
+	}
+}
+
+// TestRankingsRoutesRejectUnusableFilters keeps the two ranking routes on the
+// same 400 contract as the list, stats and histogram routes.
+func TestRankingsRoutesRejectUnusableFilters(t *testing.T) {
+	h := &LoggingHandler{logManager: &topicFilterLogManager{}, redactedKeysResolver: noRedactedKeys{}, config: &lib.Config{ClientConfig: &configstore.ClientConfig{}}}
+	cases := []struct {
+		name  string
+		route fasthttp.RequestHandler
+		query map[string]string
+	}{
+		{"model rankings: malformed start_time", h.getModelRankings, map[string]string{"start_time": "1700000000"}},
+		{"model rankings: empty topic_ids", h.getModelRankings, map[string]string{"topic_ids": " , "}},
+		{"dimension rankings: malformed end_time", h.getDimensionRankings, map[string]string{"dimension": "team", "end_time": "yesterday"}},
+		{"dimension rankings: empty topic_ids", h.getDimensionRankings, map[string]string{"dimension": "team", "topic_ids": " , "}},
+	}
+	for _, tc := range cases {
+		ctx := &fasthttp.RequestCtx{}
+		for k, v := range tc.query {
+			ctx.QueryArgs().Set(k, v)
+		}
+		tc.route(ctx)
+		require.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode(), "%s answered %d: %s", tc.name, ctx.Response.StatusCode(), ctx.Response.Body())
+	}
+}
+
+// TestBreakdownHistogramsRejectMalformedBucketSize extends the bucket_size
+// validation to the breakdown families and the dimension handlers.
+func TestBreakdownHistogramsRejectMalformedBucketSize(t *testing.T) {
+	h := &LoggingHandler{logManager: &bucketSizeFamilyLogManager{}, redactedKeysResolver: noRedactedKeys{}, config: &lib.Config{ClientConfig: &configstore.ClientConfig{}}}
+	routes := map[string]fasthttp.RequestHandler{
+		"GET /api/logs/histogram/cost/by-provider":       h.getLogsProviderCostHistogram,
+		"GET /api/logs/histogram/tokens/by-provider":     h.getLogsProviderTokenHistogram,
+		"GET /api/logs/histogram/latency/by-provider":    h.getLogsProviderLatencyHistogram,
+		"GET /api/logs/histogram/throughput/by-provider": h.getLogsProviderThroughputHistogram,
+		"GET /api/logs/histogram/cost/by-dimension":      h.getLogsDimensionCostHistogram,
+		"GET /api/logs/histogram/tokens/by-dimension":    h.getLogsDimensionTokenHistogram,
+		"GET /api/logs/histogram/latency/by-dimension":   h.getLogsDimensionLatencyHistogram,
+	}
+	for name, route := range routes {
+		ctx := &fasthttp.RequestCtx{}
+		ctx.QueryArgs().Set("start_time", "2026-01-01T00:00:00Z")
+		ctx.QueryArgs().Set("end_time", "2026-01-02T00:00:00Z")
+		ctx.QueryArgs().Set("bucket_size", "1h")
+		if strings.Contains(name, "by-dimension") {
+			ctx.QueryArgs().Set("dimension", "provider")
+		}
+		route(ctx)
+		require.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode(), "%s accepted bucket_size=1h: %s", name, ctx.Response.Body())
+	}
 }

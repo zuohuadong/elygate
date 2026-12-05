@@ -3800,8 +3800,13 @@ func preloadVirtualKeyBaseRelations(db *gorm.DB) *gorm.DB {
 		Preload("ProviderConfigs").
 		Preload("ProviderConfigs.Budgets").
 		Preload("ProviderConfigs.RateLimit").
+		// The key's own model rules are part of the virtual key's effective access: a key
+		// can blacklist models, be disabled, or serve one vLLM model name, and governance
+		// refuses a model no enabled key supports. Selecting only the allow-list left the
+		// management read unable to report (or honour) the rest. vllm_url is deliberately
+		// not selected: it is a secret, and this read has no use for it.
 		Preload("ProviderConfigs.Keys", func(db *gorm.DB) *gorm.DB {
-			return db.Select("id, name, key_id, models_json, provider")
+			return db.Select("id, name, key_id, models_json, blacklisted_models_json, enabled, vllm_model_name, provider")
 		}).
 		Preload("MCPConfigs").
 		Preload("MCPConfigs.MCPClient").
@@ -10975,7 +10980,15 @@ func (s *RDBConfigStore) CreateWebhookEndpoint(ctx context.Context, endpoint *ta
 		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
 			return err
 		}
-		return s.parseGormError(tx.Create(persist).Error)
+		if err := s.parseGormError(tx.Create(persist).Error); err != nil {
+			return err
+		}
+		// GORM stamps CreatedAt/UpdatedAt on the row it writes, which is the
+		// isolated copy, so the caller's struct would still carry zero times and
+		// a create response built from it would disagree with a later read.
+		endpoint.CreatedAt = persist.CreatedAt
+		endpoint.UpdatedAt = persist.UpdatedAt
+		return nil
 	})
 }
 

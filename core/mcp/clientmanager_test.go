@@ -2955,3 +2955,106 @@ func TestAddClientRefusesTheInternalClientName(t *testing.T) {
 	m.mu.RUnlock()
 	assert.False(t, added, "the refused client is not added")
 }
+
+// TestCreateSTDIOConnectionRejectsMissingCommand keeps the fast failure for a
+// command that cannot be resolved: it fails the same way on every attempt, so it
+// is refused before spawn and named with the client and the service PATH.
+func TestCreateSTDIOConnectionRejectsMissingCommand(t *testing.T) {
+	t.Parallel()
+
+	config := &schemas.MCPClientConfig{
+		Name:           "test-stdio-client",
+		ConnectionType: schemas.MCPConnectionTypeSTDIO,
+		StdioConfig:    &schemas.MCPStdioConfig{Command: "definitely-not-a-real-command-bifrost"},
+	}
+
+	_, _, err := (&MCPManager{}).createSTDIOConnection(context.Background(), config, nil)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "was not found on the service PATH")
+	require.Contains(t, err.Error(), "test-stdio-client")
+	require.True(t, isPermanentConnectError(err), "an unresolvable command must not be retried")
+}
+
+// TestCreateSTDIOConnectionRejectsDirectoryCommand covers a command that
+// resolves to a directory rather than an executable.
+func TestCreateSTDIOConnectionRejectsDirectoryCommand(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	config := &schemas.MCPClientConfig{
+		Name:           "test-stdio-client",
+		ConnectionType: schemas.MCPConnectionTypeSTDIO,
+		StdioConfig:    &schemas.MCPStdioConfig{Command: dir},
+	}
+
+	_, _, err := (&MCPManager{}).createSTDIOConnection(context.Background(), config, nil)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "is a directory")
+}
+
+// TestPreflightStdioCommandLeavesArgumentsAlone pins the boundary of the only
+// pre-spawn check. A script or option value that does not exist on this host is
+// a working configuration when a container runner, a wrapper or an optional
+// config flag resolves it, so arguments must never be refused here. Each case
+// goes through the real constructor with its own argument list.
+func TestPreflightStdioCommandLeavesArgumentsAlone(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{"container-internal script", []string{"-i", "image", "python", "/app/only-in-container/server.py"}},
+		{"optional rcfile", []string{"--rcfile", "/nonexistent/for-bifrost-test/optional-init.sh", "-c", "true"}},
+		{"optional env file", []string{"--env-file-if-exists", "/nonexistent/for-bifrost-test/mcp.env", "server.js"}},
+		{"output path", []string{"--out", "/nonexistent/for-bifrost-test/report.py"}},
+	}
+	for _, tc := range cases {
+		config := &schemas.MCPClientConfig{
+			Name:           "arg-client",
+			ConnectionType: schemas.MCPConnectionTypeSTDIO,
+			StdioConfig:    &schemas.MCPStdioConfig{Command: "echo", Args: tc.args},
+		}
+		_, _, err := (&MCPManager{}).createSTDIOConnection(context.Background(), config, nil)
+		require.NoError(t, err, tc.name)
+	}
+
+	// The same helper still refuses an unresolvable command, which is the case
+	// the check exists for.
+	require.Error(t, preflightStdioCommand("definitely-not-a-real-command-bifrost", "arg-client"))
+}
+
+// TestCreateSTDIOConnectionAllowsAbsentOptionalConfigPaths drives the real
+// constructor: a client whose option value names a missing file but whose entry
+// command exists must be built, not refused as a permanent misconfiguration.
+func TestCreateSTDIOConnectionAllowsAbsentOptionalConfigPaths(t *testing.T) {
+	t.Parallel()
+
+	config := &schemas.MCPClientConfig{
+		Name:           "test-stdio-client",
+		ConnectionType: schemas.MCPConnectionTypeSTDIO,
+		StdioConfig: &schemas.MCPStdioConfig{
+			Command: "echo",
+			Args:    []string{"--rcfile", "/nonexistent/for-bifrost-test/optional-init.sh", "-c", "true"},
+		},
+	}
+
+	_, _, err := (&MCPManager{}).createSTDIOConnection(context.Background(), config, nil)
+	require.NoError(t, err)
+}
+
+// TestStdioInitializeErrorAddsTheStartHint: a stdio child that exits before the
+// handshake only yields "transport closed", so the error carries the causes to
+// check. Other transports keep their message unchanged.
+func TestStdioInitializeErrorAddsTheStartHint(t *testing.T) {
+	t.Parallel()
+
+	base := errors.New("transport error: transport closed")
+	stdioErr := stdioInitializeError(schemas.MCPConnectionTypeSTDIO, base)
+	require.ErrorIs(t, stdioErr, base)
+	require.Contains(t, stdioErr.Error(), "PrivateTmp")
+	require.Contains(t, stdioErr.Error(), "did not complete the MCP handshake")
+
+	httpErr := stdioInitializeError(schemas.MCPConnectionTypeHTTP, base)
+	require.Equal(t, "failed to initialize MCP client: "+base.Error(), httpErr.Error())
+}

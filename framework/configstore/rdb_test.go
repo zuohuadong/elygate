@@ -8111,3 +8111,74 @@ func TestUsageResetEpochConfigUpdatesPreserveRuntime(t *testing.T) {
 	require.Equal(t, epoch-1, loadedRate.RequestUsageResetEpoch)
 	require.Equal(t, 7.0, loadedBudget.CurrentUsage)
 }
+
+// TestWebhookEndpointCreateStampsCallerTimes pins that the create path leaves
+// real timestamps on the caller's struct: the row is written through an isolated
+// copy (so a failed write cannot corrupt the caller's plaintext secret), and
+// GORM stamps CreatedAt/UpdatedAt on that copy. A create response built from the
+// caller's struct must still report the times a later read returns.
+func TestWebhookEndpointCreateStampsCallerTimes(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+
+	endpoint := testWebhookEndpoint("create-stamps-times")
+	require.NoError(t, store.CreateWebhookEndpoint(ctx, endpoint))
+	require.False(t, endpoint.CreatedAt.IsZero(), "create must stamp created_at on the caller's struct")
+	require.False(t, endpoint.UpdatedAt.IsZero(), "create must stamp updated_at on the caller's struct")
+
+	fetched, err := store.GetWebhookEndpointByID(ctx, endpoint.ID)
+	require.NoError(t, err)
+	assert.WithinDuration(t, fetched.CreatedAt, endpoint.CreatedAt, time.Second)
+	assert.WithinDuration(t, fetched.UpdatedAt, endpoint.UpdatedAt, time.Second)
+}
+
+// The virtual key detail read has to carry a bound key's own model rules: a caller that
+// only sees the allow-list cannot tell a disabled key, a blacklisted model, or a vLLM
+// key pinned to one served name, and would report access the gateway refuses.
+func TestGetVirtualKeyCarriesKeyModelRules(t *testing.T) {
+	ctx := context.Background()
+	store := setupRDBTestStore(t)
+
+	disabled := false
+	served := "served-a"
+	key := &tables.TableKey{
+		KeyID:                 "key-with-rules",
+		Name:                  "key-with-rules",
+		Provider:              "openai",
+		Value:                 *schemas.NewSecretVar("sk-test"),
+		Models:                schemas.WhiteList{"*"},
+		BlacklistedModels:     schemas.BlackList{"gpt-4o"},
+		Enabled:               &disabled,
+		VLLMKeyConfig:         &schemas.VLLMKeyConfig{ModelName: served, URL: *schemas.NewSecretVar("https://user:pass@vllm.internal/v1")},
+	}
+	require.NoError(t, store.DB().WithContext(ctx).Create(key).Error)
+
+	vk := &tables.TableVirtualKey{
+		ID:    "vk-key-rules",
+		Name:  "Key Rules",
+		Value: *schemas.NewSecretVar("vk-key-rules-value"),
+		IsActive: schemas.Ptr(true),
+		ProviderConfigs: []tables.TableVirtualKeyProviderConfig{{
+			Provider:      "openai",
+			AllowedModels: schemas.WhiteList{"*"},
+			AllowAllKeys:  false,
+			Keys:          []tables.TableKey{*key},
+		}},
+	}
+	require.NoError(t, store.CreateVirtualKey(ctx, vk))
+
+	stored, err := store.GetVirtualKey(ctx, vk.ID)
+	require.NoError(t, err)
+	require.Len(t, stored.ProviderConfigs, 1)
+	require.Len(t, stored.ProviderConfigs[0].Keys, 1)
+	got := stored.ProviderConfigs[0].Keys[0]
+	require.Equal(t, []string{"*"}, []string(got.Models))
+	require.Equal(t, []string{"gpt-4o"}, []string(got.BlacklistedModels))
+	require.NotNil(t, got.Enabled)
+	require.False(t, *got.Enabled)
+	require.NotNil(t, got.VLLMKeyConfig)
+	require.Equal(t, "served-a", got.VLLMKeyConfig.ModelName)
+	// The endpoint URL is a credential, and this read must not hand it out.
+	require.Nil(t, got.VLLMUrl)
+	require.Empty(t, got.VLLMKeyConfig.URL.GetValue())
+}

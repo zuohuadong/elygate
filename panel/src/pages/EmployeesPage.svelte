@@ -6,6 +6,10 @@
 	import { confirmAction } from '../lib/confirm.svelte';
 	import { getListPayload, requestJson, type JsonRecord } from '../lib/api';
 	import { withBasePath } from '../lib/base-path';
+	import { ACB_FILE_EXTENSION, ACB_MIME_TYPE, bundleToFileString } from '../lib/agentconfig';
+	import { buildScopedAgentConfig } from '../lib/agentconfig-assignment';
+	import { scopeFromVirtualKey, vkScopeProblem } from '../lib/agentconfig-scope';
+	import { assignedVirtualMcpGrants, loadAgentConfigSources, type AgentConfigSourceName } from '../lib/agentconfig-source';
 
 	interface Props { resourceName: string; }
 	interface EmployeeForm {
@@ -21,6 +25,10 @@
 
 	let { resourceName }: Props = $props();
 	const i18n = useTranslation();
+	// Warnings that say something about what this key grants, as opposed to a global
+	// export limitation such as a long prompt title.
+	const SCOPE_WARNING_CODES = new Set(['mcp-tools-restricted', 'mcp-disabled', 'mcp-grants-elsewhere', 'mcp-unsupported-transport',
+		'mcp-command-not-public', 'mcp-no-command', 'mcp-name-too-long', 'mcp-description-redacted', 'agent-invalid']);
 	let employees = $state.raw<JsonRecord[]>([]);
 	let virtualKeys = $state.raw<JsonRecord[]>([]);
 	let form = $state<EmployeeForm>(emptyForm());
@@ -37,6 +45,19 @@
 	let returnFocusElement = $state<HTMLElement | null>(null);
 	let loadSeq = 0;
 	let resetIds = $state<string[]>([]);
+	let agentConfigIds = $state<string[]>([]);
+	// Read through a function so a language switch is reflected in messages built later.
+	function sourceLabel(name: AgentConfigSourceName): string {
+		const labels: Record<AgentConfigSourceName, [string, string]> = {
+			models: ['模型', 'models'],
+			mcpClients: ['MCP', 'MCP'],
+			skills: ['Skills', 'Skills'],
+			prompts: ['提示词', 'prompts'],
+			agents: ['Agents', 'Agents'],
+		};
+		const [zh, en] = labels[name];
+		return text(zh, en);
+	}
 	const filteredEmployees = $derived.by(() => {
 		const query = search.trim().toLowerCase();
 		if (!query) return employees;
@@ -44,6 +65,7 @@
 			.some((value) => String(value ?? '').toLowerCase().includes(query)));
 	});
 	function isResetting(id: string): boolean { return resetIds.includes(id); }
+	function isCopyingAgentConfig(id: string): boolean { return agentConfigIds.includes(id); }
 
 	function text(zh: string, en: string): string { return i18n.locale === 'zh-CN' ? zh : en; }
 	function emptyForm(): EmployeeForm {
@@ -52,6 +74,16 @@
 	function stringValue(record: JsonRecord, key: string): string { return typeof record[key] === 'string' ? String(record[key]) : ''; }
 	function boolValue(record: JsonRecord, key: string): boolean { return record[key] !== false; }
 	function keyList(record: JsonRecord): JsonRecord[] { return Array.isArray(record.virtual_keys) ? record.virtual_keys.filter((key): key is JsonRecord => !!key && typeof key === 'object' && !Array.isArray(key)) : []; }
+	function downloadBundleFile(fileName: string, contents: string): void {
+		const objectUrl = URL.createObjectURL(new Blob([contents], { type: ACB_MIME_TYPE }));
+		const anchor = document.createElement('a');
+		anchor.href = objectUrl;
+		anchor.download = fileName;
+		document.body.appendChild(anchor);
+		anchor.click();
+		anchor.remove();
+		URL.revokeObjectURL(objectUrl);
+	}
 	function applicationLabel(value: unknown): string {
 		const applications = String(value ?? '').trim();
 		if (!applications) return '—';
@@ -205,6 +237,132 @@
 		}
 	}
 
+	// copyAgentConfig hands the employee's own key its AgentConfig deep link: the
+	// bundle is narrowed to the models, MCP servers and agents that key is allowed to
+	// use, so the import cannot advertise access the key does not have.
+	async function copyAgentConfig(employee: JsonRecord): Promise<void> {
+		const keyId = assignedKeyId(employee);
+		const employeeId = stringValue(employee, 'id');
+		if (!keyId) {
+			error = text('该员工尚未绑定虚拟密钥，无法生成配置。', 'This employee has no bound virtual key, so no configuration can be built.');
+			return;
+		}
+		if (isCopyingAgentConfig(employeeId)) return;
+		agentConfigIds = [...agentConfigIds, employeeId];
+		error = '';
+		notice = '';
+		try {
+			const key = await requestJson<JsonRecord>(`/api/governance/virtual-keys/${encodeURIComponent(keyId)}`);
+			// A key that is disabled or expired is refused by governance for every
+			// request, so handing out a bundle describing its grants would be a lie.
+			const problem = vkScopeProblem(key);
+			if (problem === 'inactive') throw new Error(text('该员工的虚拟密钥已停用，无法生成可用配置。', 'The bound virtual key is disabled, so there is no usable configuration to hand out.'));
+			if (problem === 'expired') throw new Error(text('该员工的虚拟密钥已过期，请先续期后重试。', 'The bound virtual key has expired; renew it and retry.'));
+			if (problem === 'unreadable') throw new Error(text('虚拟密钥响应无法识别（可能后端异常或字段变更），已拒绝据此生成配置。', 'The virtual key response could not be read (a backend fault or a changed field), so no bundle was built from it.'));
+			const loaded = await loadAgentConfigSources();
+			const label = `${stringValue(employee, 'name') || stringValue(employee, 'username') || employeeId} · ${assignedKeyName(employee)}`;
+			const scope = scopeFromVirtualKey(key);
+			// The ids alone do not say whether those virtual MCPs offer anything: a disabled
+			// or empty one grants nothing, and treating the assignment as access would hand
+			// out a bundle plus a claim that does not hold.
+			if (scope.mcpOutsideKey) {
+				const wrapper = key as { virtual_mcp_ids?: unknown };
+				const ids = Array.isArray(wrapper.virtual_mcp_ids)
+					? wrapper.virtual_mcp_ids.map((id) => String(id)).filter(Boolean)
+					: [];
+				// A virtual MCP naming a deleted, disabled, or tool-less client grants nothing:
+				// none of those serve a tool at runtime.
+				const clients = (loaded.source.mcpClients as { clients?: unknown[] } | undefined)?.clients ?? [];
+				const usableClientIDs = new Set<string>();
+				for (const client of clients) {
+					if (!client || typeof client !== 'object') continue;
+					const config = (client as { config?: unknown }).config ?? client;
+					if (!config || typeof config !== 'object') continue;
+					const record = config as Record<string, unknown>;
+					const id = typeof record.client_id === 'string' ? record.client_id : '';
+					if (!id || record.disabled === true) continue;
+					// Reachability, not expressibility: a client that exposes a named subset of
+					// tools still serves them to a virtual MCP spec that names one, even though
+					// no ACB entry can carry that subset. An absent or null list reaches
+					// nothing (core/schemas/mcp.go ToolsToExecute semantics).
+					const tools = record.tools_to_execute;
+					if (!Array.isArray(tools) || tools.length === 0) continue;
+					usableClientIDs.add(id);
+				}
+				const grant = await assignedVirtualMcpGrants(ids, usableClientIDs);
+				if (grant === 'unreadable') {
+					throw new Error(text('无法读取该密钥分配的虚拟 MCP，无法确认授权范围，请稍后重试。', 'The virtual MCPs assigned to this key could not be read, so its grants cannot be confirmed; retry later.'));
+				}
+				scope.mcpOutsideKey = grant === 'grants';
+			}
+			const scoped = await buildScopedAgentConfig(loaded.source, scope, label, key);
+			// A failed source can be the only one the key grants, so report the failure
+			// before concluding the key grants nothing.
+			const incomplete = loaded.failed.length > 0
+				? text(`（${loaded.failed.map((name) => sourceLabel(name)).join('、')} 读取失败，配置可能不完整）`, ` (${loaded.failed.join(', ')} failed to load, so the bundle may be incomplete)`)
+				: '';
+			// A key whose MCP access comes from its assigned virtual MCPs grants something
+			// real even though the bundle cannot list those clients; deliver what it has and
+			// say so, rather than claiming the key grants nothing.
+			if (!scoped.hasScopedContent && !scope.mcpOutsideKey) {
+				if (loaded.failed.length > 0) {
+					throw new Error(text(`部分配置来源读取失败${incomplete}，无法确认该密钥的授权范围。`, `Some configuration sources failed to load${incomplete}, so the key's grants cannot be confirmed.`));
+				}
+				// A grant can be real yet impossible to express (a client with a tool subset,
+				// an in-process server, a disabled client). Name that reason instead of
+				// claiming the key grants nothing.
+				// Only the scoping warnings (a client the key grants but the bundle cannot
+				// express) explain an empty result; a global prompt-title warning does not.
+				const scopeWarnings = scoped.result.warnings.filter((warning) => SCOPE_WARNING_CODES.has(warning.code));
+				if (scopeWarnings.length > 0) {
+					throw new Error(text(`该密钥的授权无法写入 AgentConfig（${scopeWarnings.length} 项被省略：MCP client 仅授权部分工具、已停用、为 in-process 类型、缺少启动命令或含密钥，或 Agent 名称超出上限），请调整授权后重试。`, `This key's grants cannot be expressed in an AgentConfig bundle (${scopeWarnings.length} items omitted: an MCP client with a tool subset, disabled, in-process, missing a launch command or carrying a credential, or an agent name over the limit); adjust the grant and retry.`));
+				}
+				throw new Error(text('该密钥没有可用的模型、MCP 或 Agent 授权，生成的配置为空。', 'This key grants no models, MCP servers or agents, so the bundle would be empty.'));
+			}
+			const narrowed = scoped.result.warnings.length > 0
+				? text(`（${scoped.result.warnings.length} 项已收窄或省略）`, ` (${scoped.result.warnings.length} items narrowed or omitted)`)
+				: '';
+			// A clipboard object can exist and still refuse the write (permissions, an
+			// insecure context, a browser policy), so the write decides, not its presence.
+			let copied = false;
+			if (scoped.fitsDeepLink && navigator.clipboard) {
+				try {
+					await navigator.clipboard.writeText(scoped.deepLink);
+					copied = true;
+				} catch {
+					copied = false;
+				}
+			}
+			if (!copied) {
+				// Both a grant too large for a URL and a browser without clipboard access
+				// still have to deliver this key's own bundle; the global export is not a
+				// substitute because it describes the whole gateway.
+				const fileName = `${label.replace(/[^\w.-]+/g, '-')}${ACB_FILE_EXTENSION}`;
+				// bundleToFileString refuses a payload above the ACB file limit; say that
+				// plainly instead of falling through to a generic failure.
+				let contents: string;
+				try {
+					contents = bundleToFileString(scoped.bundle);
+				} catch {
+					throw new Error(text('该密钥的授权范围超过 AgentConfig 文件上限（1 MB），无法交付；请缩小授权范围后重试。', 'This key grants more than the 1 MB AgentConfig file limit allows, so nothing can be delivered; narrow the grant and retry.'));
+				}
+				downloadBundleFile(fileName, contents);
+				const reason = !scoped.fitsDeepLink
+					? text('授权范围超出深链长度上限', 'the grant exceeds the deep-link length limit')
+					: !navigator.clipboard
+						? text('浏览器不支持剪贴板', 'the browser has no clipboard access')
+						: text('浏览器拒绝写入剪贴板', 'the browser refused the clipboard write');
+				notice = text(`已改为下载 ${fileName}（${reason}）${narrowed}${incomplete}。`, `Downloaded ${fileName} instead (${reason})${narrowed}${incomplete}.`);
+				return;
+			}
+			notice = text(`已复制该员工专属的 AgentConfig 深链${narrowed}${incomplete}。`, `Copied this employee's AgentConfig deep link${narrowed}${incomplete}.`);
+		} catch (cause) {
+			error = displayError(cause, text('生成 AgentConfig 失败。', 'Failed to build the AgentConfig bundle.'));
+		} finally {
+			agentConfigIds = agentConfigIds.filter((current) => current !== employeeId);
+		}
+	}
+
 	async function copyCredential(): Promise<void> {
 		if (!revealedCredential) return;
 		try {
@@ -237,7 +395,7 @@
 	<div class="toolbar"><input type="search" bind:value={search} placeholder={text('搜索姓名、用户名、部门或岗位', 'Search name, username, department, or role')} /><span>{filteredEmployees.length} {text('名员工', 'employees')}</span></div>
 	<div class="table-wrap" aria-busy={loading}>
 		<table><thead><tr><th>{text('员工', 'Employee')}</th><th>{text('部门 / 岗位', 'Department / role')}</th><th>{text('适用软件（允许使用的客户端）', 'Applications (allowed clients)')}</th><th>{text('账号类型', 'Account type')}</th><th>{text('专属密钥', 'Dedicated key')}</th><th>{text('状态', 'Status')}</th><th>{text('操作', 'Actions')}</th></tr></thead>
-		<tbody>{#each filteredEmployees as employee (stringValue(employee, 'id'))}<tr><td><strong>{stringValue(employee, 'name')}</strong><small>{text('登录账号', 'Login account')}：{stringValue(employee, 'username')}</small></td><td>{stringValue(employee, 'department') || '—'}<small>{stringValue(employee, 'job_title') || '—'}</small></td><td>{applicationLabel(employee.applications)}</td><td>{stringValue(employee, 'account_type') || '—'}</td><td>{assignedKeyName(employee)}{#if assignedKeyName(employee) !== '—'}<small class="bound">{text('已绑定', 'Bound')}</small>{/if}</td><td><span class:active={boolValue(employee, 'is_active')} class="status">{boolValue(employee, 'is_active') ? text('启用', 'Active') : text('停用', 'Disabled')}</span></td><td class="actions"><button type="button" onclick={() => openEdit(employee)}>{text('编辑', 'Edit')}</button><button type="button" disabled={isResetting(stringValue(employee, 'id'))} onclick={() => void resetPassword(employee)}>{text('重置密码', 'Reset password')}</button></td></tr>{:else}<tr><td colspan="7" class="empty">{loading ? text('正在加载…', 'Loading…') : text('暂无员工。', 'No employees.')}</td></tr>{/each}</tbody></table>
+		<tbody>{#each filteredEmployees as employee (stringValue(employee, 'id'))}<tr><td><strong>{stringValue(employee, 'name')}</strong><small>{text('登录账号', 'Login account')}：{stringValue(employee, 'username')}</small></td><td>{stringValue(employee, 'department') || '—'}<small>{stringValue(employee, 'job_title') || '—'}</small></td><td>{applicationLabel(employee.applications)}</td><td>{stringValue(employee, 'account_type') || '—'}</td><td>{assignedKeyName(employee)}{#if assignedKeyName(employee) !== '—'}<small class="bound">{text('已绑定', 'Bound')}</small>{/if}</td><td><span class:active={boolValue(employee, 'is_active')} class="status">{boolValue(employee, 'is_active') ? text('启用', 'Active') : text('停用', 'Disabled')}</span></td><td class="actions"><button type="button" onclick={() => openEdit(employee)}>{text('编辑', 'Edit')}</button><button type="button" disabled={isResetting(stringValue(employee, 'id'))} onclick={() => void resetPassword(employee)}>{text('重置密码', 'Reset password')}</button><button type="button" data-testid={`employee-agent-config-${stringValue(employee, 'id')}`} disabled={!assignedKeyId(employee) || isCopyingAgentConfig(stringValue(employee, 'id'))} onclick={() => void copyAgentConfig(employee)}>{isCopyingAgentConfig(stringValue(employee, 'id')) ? text('生成中…', 'Building…') : text('复制 AgentConfig', 'Copy AgentConfig')}</button></td></tr>{:else}<tr><td colspan="7" class="empty">{loading ? text('正在加载…', 'Loading…') : text('暂无员工。', 'No employees.')}</td></tr>{/each}</tbody></table>
 	</div>
 </section>
 
