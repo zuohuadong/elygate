@@ -16,6 +16,7 @@ import (
 	"github.com/fasthttp/router"
 	"github.com/maximhq/bifrost/core/schemas"
 	configtables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/plugins/logging"
@@ -28,6 +29,7 @@ type Handler struct {
 	logManager logging.LogManager
 	lifecycle  VirtualKeyLifecycle
 	releases   RoutingReleaseActivator
+	shadow     RoutingShadowController
 	usageSync  usageSyncState
 }
 
@@ -56,7 +58,7 @@ type usageSyncRun struct {
 // VirtualKeyLifecycle keeps control-plane key changes synchronized with the
 // gateway's in-memory governance state. It is optional for isolated store tests.
 type VirtualKeyLifecycle interface {
-	ReloadVirtualKey(context.Context, string) (*configtables.TableVirtualKey, error)
+	ReloadVirtualKey(context.Context, string, ...livestore.RefreshOption) (*configtables.TableVirtualKey, error)
 	RemoveVirtualKey(context.Context, string) error
 }
 
@@ -75,8 +77,16 @@ func NewHandler(store *Store, logManager logging.LogManager, lifecycle ...Virtua
 		if activator, ok := lifecycle[0].(RoutingReleaseActivator); ok {
 			h.releases = activator
 		}
+		if shadow, ok := lifecycle[0].(RoutingShadowController); ok {
+			h.shadow = shadow
+		}
 	}
 	return h
+}
+
+// SetRoutingShadowController overrides the runtime shadow evaluator controller for tests or custom wiring.
+func (h *Handler) SetRoutingShadowController(shadow RoutingShadowController) {
+	h.shadow = shadow
 }
 
 func (h *Handler) syncVirtualKey(ctx context.Context, virtualKeyID string) error {
@@ -124,6 +134,7 @@ func (h *Handler) RegisterRoutes(r *router.Router, middlewares ...schemas.Bifros
 	h.RegisterRoutingPolicyVersionRoutes(r, middlewares...)
 	h.RegisterRoutingReleaseReadRoutes(r, middlewares...)
 	h.RegisterRoutingReleaseWriteRoutes(r, middlewares...)
+	h.RegisterRoutingShadowRoutes(r, middlewares...)
 }
 
 func (h *Handler) InferenceAccessMiddleware() schemas.BifrostHTTPMiddleware {

@@ -37,6 +37,11 @@ const (
 	rssFeedUnavailableMessage = "feed could not be loaded"
 )
 
+// errRSSFeedsUnavailable answers every feed route while the handler's store is nil: the config
+// store does not provide RSS feed storage (it does not implement configstore.RSSFeedStore), for
+// example a store that wraps another by embedding the ConfigStore interface, which promotes only
+// that interface's methods. RequireConfigStoreMiddleware refuses only a disabled config store, so
+// these routes check the feed store themselves.
 var errRSSFeedsUnavailable = errors.New("rss feed storage is unavailable")
 
 // rssItemsFetchTimeout bounds one items request and one probe; a var so tests can shorten it.
@@ -48,15 +53,18 @@ var rssItemsFetchTimeout = 15 * time.Second
 // None of this is on the inference path.
 type RSSFeedsHandler struct {
 	store   configstore.RSSFeedStore
-	manager *rssfeed.Manager
+	runtime *rssfeed.Manager
 }
 
-func NewRSSFeedsHandler(store configstore.ConfigStore, manager *rssfeed.Manager) *RSSFeedsHandler {
-	feedStore, _ := store.(configstore.RSSFeedStore)
-	if manager == nil {
-		manager = rssfeed.NewManager()
+// NewRSSFeedsHandler serves the feed API over store, fetching and caching feeds through runtime,
+// which is required. store may be nil, or a config store without feeds; the feed routes then
+// answer that feeds are unavailable.
+func NewRSSFeedsHandler(store configstore.ConfigStore, runtime *rssfeed.Manager) (*RSSFeedsHandler, error) {
+	if runtime == nil {
+		return nil, MissingDependency("rss feeds", "runtime")
 	}
-	return &RSSFeedsHandler{store: feedStore, manager: manager}
+	feedStore, _ := store.(configstore.RSSFeedStore)
+	return &RSSFeedsHandler{store: feedStore, runtime: runtime}, nil
 }
 
 func (h *RSSFeedsHandler) RegisterRoutes(r *router.Router, middlewares ...schemas.BifrostHTTPMiddleware) {
@@ -84,6 +92,7 @@ type rssFeedListResponse struct {
 	Feeds []tables.TableRSSFeed `json:"feeds"`
 }
 
+// listFeeds handles GET /api/rss/feeds: every configured feed, built-in and custom.
 func (h *RSSFeedsHandler) listFeeds(ctx *fasthttp.RequestCtx) {
 	if h.store == nil {
 		SendError(ctx, fasthttp.StatusServiceUnavailable, errRSSFeedsUnavailable.Error())
@@ -107,22 +116,42 @@ type rssFeedCreateRequest struct {
 	Enabled *bool  `json:"enabled,omitempty"`
 }
 
-// auditRSSFeed keeps feed mutations useful without retaining inline logos or
-// credentials that may be embedded in a custom feed URL.
+// auditRSSFeed snapshots a feed for the audit log with any credentials and paths stripped from its URLs.
 func auditRSSFeed(feed *tables.TableRSSFeed) map[string]any {
 	if feed == nil {
 		return nil
 	}
 	return map[string]any{
-		"id":           feed.ID,
-		"slug":         feed.Slug,
-		"name":         feed.Name,
-		"url":          lib.RedactURLCredentials(feed.URL),
-		"source":       feed.Source,
-		"enabled":      feed.Enabled,
-		"has_icon":     feed.Icon != "",
-		"has_icon_url": feed.IconURL != "",
+		"id":       feed.ID,
+		"slug":     feed.Slug,
+		"name":     feed.Name,
+		"url":      auditURLOrigin(feed.URL),
+		"icon_url": auditRSSFeedIcon(feed.IconURL),
+		"source":   feed.Source,
+		"enabled":  feed.Enabled,
 	}
+}
+
+// auditRSSFeedIcon keeps an icon URL out of the audit log when it is an inline image.
+func auditRSSFeedIcon(icon string) string {
+	if strings.HasPrefix(icon, "data:") {
+		return "data:(inline image)"
+	}
+	return auditURLOrigin(icon)
+}
+
+// auditURLOrigin keeps only the scheme and host of a URL for the audit log: a private feed can
+// carry its access token in the path as well as in userinfo or the query, so nothing past the
+// host is recorded, and a URL that does not parse is replaced by unparseableURLPlaceholder.
+func auditURLOrigin(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return unparseableURLPlaceholder
+	}
+	return (&url.URL{Scheme: u.Scheme, Host: u.Host}).String()
 }
 
 type rssFeedUpdateRequest struct {
@@ -132,6 +161,7 @@ type rssFeedUpdateRequest struct {
 	Enabled *bool   `json:"enabled,omitempty"`
 }
 
+// createFeed handles POST /api/rss/feeds: it validates and probes a custom feed, then saves it.
 func (h *RSSFeedsHandler) createFeed(ctx *fasthttp.RequestCtx) {
 	if h.store == nil {
 		SendError(ctx, fasthttp.StatusServiceUnavailable, errRSSFeedsUnavailable.Error())
@@ -175,6 +205,7 @@ func (h *RSSFeedsHandler) createFeed(ctx *fasthttp.RequestCtx) {
 	SendJSONWithStatus(ctx, feed, fasthttp.StatusCreated)
 }
 
+// updateFeed handles PUT /api/rss/feeds/{id}. A built-in feed can only be enabled or disabled.
 func (h *RSSFeedsHandler) updateFeed(ctx *fasthttp.RequestCtx) {
 	if h.store == nil {
 		SendError(ctx, fasthttp.StatusServiceUnavailable, errRSSFeedsUnavailable.Error())
@@ -237,14 +268,15 @@ func (h *RSSFeedsHandler) updateFeed(ctx *fasthttp.RequestCtx) {
 		h.sendStoreError(ctx, err)
 		return
 	}
+	lib.RecordAuditChange(ctx, "rss_feed.updated", "rss_feed", strconv.FormatUint(uint64(feed.ID), 10), feed.Name, before, auditRSSFeed(feed))
 	if feed.URL != previousURL {
-		h.manager.Forget(previousURL)
+		h.runtime.Forget(previousURL)
 	}
 	feed.UpdatedAt = time.Now().UTC()
-	lib.RecordAuditChange(ctx, "rss_feed.updated", "rss_feed", strconv.FormatUint(uint64(feed.ID), 10), feed.Name, before, auditRSSFeed(feed))
 	SendJSON(ctx, feed)
 }
 
+// deleteFeed handles DELETE /api/rss/feeds/{id}. Built-in feeds cannot be deleted, only disabled.
 func (h *RSSFeedsHandler) deleteFeed(ctx *fasthttp.RequestCtx) {
 	if h.store == nil {
 		SendError(ctx, fasthttp.StatusServiceUnavailable, errRSSFeedsUnavailable.Error())
@@ -268,8 +300,8 @@ func (h *RSSFeedsHandler) deleteFeed(ctx *fasthttp.RequestCtx) {
 		h.sendStoreError(ctx, err)
 		return
 	}
-	h.manager.Forget(feed.URL)
 	lib.RecordAuditChange(ctx, "rss_feed.deleted", "rss_feed", strconv.FormatUint(uint64(feed.ID), 10), feed.Name, auditRSSFeed(feed), nil)
+	h.runtime.Forget(feed.URL)
 	SendJSON(ctx, map[string]string{"message": "Feed deleted"})
 }
 
@@ -308,6 +340,7 @@ type rssSettingsUpdateRequest struct {
 	Enabled *bool `json:"enabled"`
 }
 
+// getSettings handles GET /api/rss/settings: whether the gateway-wide news switch is on.
 func (h *RSSFeedsHandler) getSettings(ctx *fasthttp.RequestCtx) {
 	if h.store == nil {
 		SendError(ctx, fasthttp.StatusServiceUnavailable, errRSSFeedsUnavailable.Error())
@@ -335,18 +368,19 @@ func (h *RSSFeedsHandler) updateSettings(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, "enabled is required")
 		return
 	}
-	before, err := h.store.GetRSSNewsEnabled(ctx)
+	previous, err := h.store.GetRSSNewsEnabled(ctx)
 	if err != nil {
-		logger.Warn("failed to read rss news setting before update: %v", err)
+		logger.Warn("failed to read rss news setting: %v", err)
 		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to update news settings")
 		return
 	}
+	before := rssSettings{Enabled: previous}
 	if err := h.store.SetRSSNewsEnabled(ctx, *req.Enabled); err != nil {
 		logger.Warn("failed to store rss news setting: %v", err)
 		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to update news settings")
 		return
 	}
-	lib.RecordAuditChange(ctx, "rss_settings.updated", "rss_settings", "rss_news_enabled", "RSS news", map[string]any{"enabled": before}, map[string]any{"enabled": *req.Enabled})
+	lib.RecordAuditChange(ctx, "rss_settings.updated", "rss_settings", "rss_settings", "News settings", before, rssSettings{Enabled: *req.Enabled})
 	SendJSON(ctx, rssSettings{Enabled: *req.Enabled})
 }
 
@@ -414,7 +448,7 @@ func (h *RSSFeedsHandler) listItems(ctx *fasthttp.RequestCtx) {
 				return
 			}
 			defer func() { <-slots }()
-			items, fetchErr := h.manager.Get(fetchCtx, enabled[i].URL)
+			items, fetchErr := h.runtime.Get(fetchCtx, enabled[i].URL)
 			mu.Lock()
 			results[i] = result{items: items, err: fetchErr}
 			finished[i] = true
@@ -480,7 +514,7 @@ func (h *RSSFeedsHandler) listItems(ctx *fasthttp.RequestCtx) {
 func (h *RSSFeedsHandler) probeFeed(feedURL string) string {
 	probeCtx, cancel := context.WithTimeout(context.Background(), rssItemsFetchTimeout)
 	defer cancel()
-	if _, err := h.manager.Fetch(probeCtx, feedURL); err != nil {
+	if _, err := h.runtime.Fetch(probeCtx, feedURL); err != nil {
 		logger.Debug("rss feed probe for %s failed: %v", feedURL, err)
 		if errors.Is(err, rssfeed.ErrNotAFeed) || strings.HasPrefix(err.Error(), "parse feed:") {
 			return "URL did not return a valid RSS or Atom feed"

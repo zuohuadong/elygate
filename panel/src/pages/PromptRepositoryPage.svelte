@@ -3,6 +3,7 @@
 	import { onMount } from 'svelte';
 	import { useTranslation } from '@svadmin/core/i18n';
 	import { displayError, parseJsonObject, prettyJson } from '../lib/forms';
+	import { confirmAction } from '../lib/confirm.svelte';
 	import { getListPayload, isJsonRecord, requestJson, type JsonRecord } from '../lib/api';
 	import { promptSessionHasCommitMessages } from '../lib/prompt-repository';
 
@@ -157,7 +158,7 @@
 		if (isSaving) return;
 		const folderId = String(folder.id ?? '');
 		if (!folderId) return;
-		if (!window.confirm(i18n.t('elygate.confirmDelete'))) return;
+		if (!(await confirmAction({ message: i18n.t('elygate.confirmDelete'), variant: 'danger' }))) return;
 		isSaving = true; error = ''; notice = '';
 		try {
 			await requestJson(`/api/prompt-repo/folders/${encodeURIComponent(folderId)}`, { method: 'DELETE' });
@@ -208,7 +209,7 @@
 	}
 
 	async function deletePrompt(): Promise<void> {
-		if (!selectedPrompt || isSaving || !window.confirm(i18n.t('elygate.confirmDelete'))) return;
+		if (!selectedPrompt || isSaving || !(await confirmAction({ message: i18n.t('elygate.confirmDelete'), variant: 'danger' }))) return;
 		const requestedPromptId = promptId();
 		isSaving = true; error = ''; notice = '';
 		try {
@@ -328,7 +329,7 @@
 	}
 
 	async function removeChild(kind: 'versions' | 'sessions', id: unknown): Promise<void> {
-		if (isSaving || !window.confirm(i18n.t('elygate.confirmDelete'))) return;
+		if (isSaving || !(await confirmAction({ message: i18n.t('elygate.confirmDelete'), variant: 'danger' }))) return;
 		const requestedPromptId = promptId();
 		const childId = String(id ?? '');
 		if (!requestedPromptId || !childId) return;

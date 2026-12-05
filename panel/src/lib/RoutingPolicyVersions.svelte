@@ -21,7 +21,7 @@
 		dirty: boolean;
 		uncertain: boolean;
 		busy?: boolean;
-		onload: (version: RoutingPolicyVersion) => boolean;
+		onload: (version: RoutingPolicyVersion) => Promise<boolean> | boolean;
 	} = $props();
 	const i18n = useTranslation();
 	const epoch = routingDraftRecovery.epoch;
@@ -159,7 +159,7 @@
 			const version = parseRoutingPolicyVersion(await requestJson<unknown>(
 				`${ROUTING_VERSION_PATH}/${encodeURIComponent(id)}`, { signal: context.request.signal }), id);
 			if (!current(context)) return;
-			if (onload(version)) status = text('已载入为新候选；活动路由未改变。', 'Loaded as a new candidate; active routing was not changed.');
+			if (await onload(version)) status = text('已载入为新候选；活动路由未改变。', 'Loaded as a new candidate; active routing was not changed.');
 		} catch (cause) {
 			if (current(context)) error = versionError(cause);
 		} finally { finish(context); }

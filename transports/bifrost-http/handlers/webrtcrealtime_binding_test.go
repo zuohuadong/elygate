@@ -99,12 +99,13 @@ func TestWebRTCRealtimeSessionRejectsChangedApplicationKey(t *testing.T) {
 func TestWebRTCRealtimeRelayRejectsRevokedKeyOverDataChannel(t *testing.T) {
 	fixture := newWebRTCApplicationKeyFixture(t)
 	gateway := newLiveOwnerTestGateway(t, nil)
-	handler := NewWebRTCRealtimeHandler(gateway.client, gateway.config)
+	handler, err := NewWebRTCRealtimeHandler(gateway.client, gateway.config)
+	require.NoError(t, err)
 	handler.SetVirtualKeyAccessChecker(controlplane.NewHandler(fixture.store, nil))
 	t.Cleanup(handler.Close)
 	rtProvider := &openaiProvider.OpenAIProvider{}
 	browser := newWebRTCTestPeer(t)
-	_, err := browser.pc.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio)
+	_, err = browser.pc.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio)
 	require.NoError(t, err)
 	browserDC, err := browser.pc.CreateDataChannel(rtProvider.RealtimeWebRTCDataChannelLabel(), nil)
 	require.NoError(t, err)

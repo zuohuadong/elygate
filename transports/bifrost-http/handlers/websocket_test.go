@@ -135,7 +135,8 @@ func (*notificationSessionStore) GetSession(_ context.Context, token string) (*t
 }
 
 func TestNotificationWebSocketAuthenticatedSessionAudience(t *testing.T) {
-	tickets := NewWSTicketStore()
+	tickets, err := NewWSTicketStore(liveStoreForTest(t))
+	require.NoError(t, err)
 	defer tickets.Stop()
 	auth := &AuthMiddleware{store: &notificationSessionStore{}, wsTicketStore: tickets}
 	auth.authConfig.Store(&configstore.AuthConfig{IsEnabled: true})
@@ -207,7 +208,10 @@ func startWebSocketTestServer(t *testing.T, middlewares ...schemas.BifrostHTTPMi
 	t.Helper()
 
 	ctx, cancel := context.WithCancel(context.Background())
-	h := NewWebSocketHandler(ctx, nil)
+	h, err := NewWebSocketHandler(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	r := router.New()
 	h.RegisterRoutes(r, middlewares...)

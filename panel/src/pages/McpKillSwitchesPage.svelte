@@ -1,9 +1,10 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { useTranslation } from '@svadmin/core/i18n';
+	import { ConfirmDialog } from '@svadmin/ui';
 	import { getAppName } from '../lib/branding';
 	import { requestJson } from '../lib/api';
-	import { displayError } from '../lib/forms';
+	import { displayError, reportMutationError } from '../lib/forms';
 	import {
 		buildMcpApprovalPayload,
 		emptyMcpApprovalDraft,
@@ -39,6 +40,11 @@
 	let isIssuingApproval = $state(false);
 	let approvalBusyID = $state('');
 	let issuedToken = $state('');
+	let confirmState = $state<
+		| { kind: 'revoke-approval'; approval: McpApprovalRecord }
+		| { kind: 'delete-switch'; rule: McpKillSwitchRecord }
+		| null
+	>(null);
 
 	function text(zh: string, en: string): string {
 		return i18n.locale === 'zh-CN' ? zh : en;
@@ -144,8 +150,13 @@
 		}
 	}
 
-	async function revokeApproval(approval: McpApprovalRecord): Promise<void> {
-		if (approvalBusyID || isIssuingApproval || !window.confirm(text(`撤销 ${approval.client_name}/${approval.tool_name} 的审批？`, `Revoke approval for ${approval.client_name}/${approval.tool_name}?`))) return;
+	function requestRevokeApproval(approval: McpApprovalRecord): void {
+		if (approvalBusyID || isIssuingApproval) return;
+		confirmState = { kind: 'revoke-approval', approval };
+	}
+
+	async function performRevokeApproval(approval: McpApprovalRecord): Promise<void> {
+		if (approvalBusyID || isIssuingApproval) return;
 		approvalBusyID = approval.id;
 		error = '';
 		notice = '';
@@ -156,7 +167,7 @@
 				: entry);
 			notice = text('审批已撤销。', 'Approval revoked.');
 		} catch (cause) {
-			error = displayError(cause, text('审批撤销失败。', 'Failed to revoke approval.'));
+			error = reportMutationError(cause, text('审批撤销失败。', 'Failed to revoke approval.'), () => void load());
 		} finally {
 			approvalBusyID = '';
 		}
@@ -225,15 +236,20 @@
 				? text('Kill Switch 已停用。', 'Kill switch disabled.')
 				: text('Kill Switch 已启用。', 'Kill switch enabled.');
 		} catch (cause) {
-			error = displayError(cause, text('状态更新失败。', 'Failed to update status.'));
+			error = reportMutationError(cause, text('状态更新失败。', 'Failed to update status.'), () => void load());
 		} finally {
 			busyKey = '';
 		}
 	}
 
-	async function remove(rule: McpKillSwitchRecord): Promise<void> {
+	function requestRemove(rule: McpKillSwitchRecord): void {
+		if (busyKey || isSaving) return;
+		confirmState = { kind: 'delete-switch', rule };
+	}
+
+	async function performRemove(rule: McpKillSwitchRecord): Promise<void> {
 		const key = keyOf(rule);
-		if (busyKey || isSaving || !window.confirm(text(`确认删除 ${scopeLabel(rule.scope)} Kill Switch？`, `Delete the ${scopeLabel(rule.scope)} kill switch?`))) return;
+		if (busyKey || isSaving) return;
 		busyKey = key;
 		error = '';
 		notice = '';
@@ -244,9 +260,20 @@
 			if (editingKey === key) resetDraft();
 			notice = text('Kill Switch 已删除。', 'Kill switch deleted.');
 		} catch (cause) {
-			error = displayError(cause, text('删除失败。', 'Failed to delete.'));
+			error = reportMutationError(cause, text('删除失败。', 'Failed to delete.'), () => void load());
 		} finally {
 			busyKey = '';
+		}
+	}
+
+	async function handleConfirmAction(): Promise<void> {
+		const pending = confirmState;
+		confirmState = null;
+		if (!pending) return;
+		if (pending.kind === 'revoke-approval') {
+			await performRevokeApproval(pending.approval);
+		} else {
+			await performRemove(pending.rule);
 		}
 	}
 
@@ -298,7 +325,7 @@
 						<td class="reason">{rule.reason || '—'}</td>
 						<td>{dateLabel(rule.expires_at)}</td>
 						<td>{dateLabel(rule.updated_at, '—')}</td>
-						<td><div class="actions"><button type="button" disabled={busyKey === key || isSaving} onclick={() => editRule(rule)}>{text('编辑', 'Edit')}</button><button class="danger" type="button" disabled={busyKey === key || isSaving} onclick={() => void remove(rule)}>{text('删除', 'Delete')}</button></div></td>
+						<td><div class="actions"><button type="button" disabled={busyKey === key || isSaving} onclick={() => editRule(rule)}>{text('编辑', 'Edit')}</button><button class="danger" type="button" disabled={busyKey === key || isSaving} onclick={() => requestRemove(rule)}>{text('删除', 'Delete')}</button></div></td>
 					</tr>
 				{:else}
 					<tr><td class="empty" colspan="7">{isLoading ? text('加载中…', 'Loading…') : text('尚未配置 Kill Switch。', 'No kill switches configured.')}</td></tr>
@@ -328,6 +355,7 @@
 				<strong>{text('一次性令牌', 'One-time token')}</strong>
 				<code>{issuedToken}</code>
 				<button type="button" onclick={() => void copyIssuedToken()}>{text('复制', 'Copy')}</button>
+				<button type="button" onclick={() => (issuedToken = '')}>{text('隐藏', 'Dismiss')}</button>
 			</div>
 		{/if}
 	</section>
@@ -343,7 +371,7 @@
 						<td><span class="badge">{approval.status === 'active' ? text('有效', 'Active') : approval.status === 'revoked' ? text('已撤销', 'Revoked') : text('已过期', 'Expired')}</span></td>
 						<td>{approvalDate(approval.expires_at)}</td>
 						<td class="reason">{approval.reason || '—'}</td>
-						<td><button class="danger" type="button" disabled={approval.status !== 'active' || approvalBusyID === approval.id || isIssuingApproval} onclick={() => void revokeApproval(approval)}>{text('撤销', 'Revoke')}</button></td>
+						<td><button class="danger" type="button" disabled={approval.status !== 'active' || approvalBusyID === approval.id || isIssuingApproval} onclick={() => requestRevokeApproval(approval)}>{text('撤销', 'Revoke')}</button></td>
 					</tr>
 				{:else}
 					<tr><td class="empty" colspan="6">{isLoading ? text('加载中…', 'Loading…') : text('尚未签发短期审批。', 'No short-term approvals issued.')}</td></tr>
@@ -352,6 +380,21 @@
 		</table>
 	</section>
 </section>
+
+<ConfirmDialog
+	open={confirmState !== null}
+	title={confirmState?.kind === 'revoke-approval' ? text('撤销 MCP 短期审批', 'Revoke MCP approval') : text('删除 MCP Kill Switch', 'Delete MCP kill switch')}
+	message={confirmState?.kind === 'revoke-approval'
+		? text(`撤销 ${confirmState.approval.client_name}/${confirmState.approval.tool_name} 的审批？`, `Revoke approval for ${confirmState.approval.client_name}/${confirmState.approval.tool_name}?`)
+		: confirmState
+			? text(`确认删除 ${scopeLabel(confirmState.rule.scope)} Kill Switch？`, `Delete the ${scopeLabel(confirmState.rule.scope)} kill switch?`)
+			: ''}
+	confirmText={confirmState?.kind === 'revoke-approval' ? text('确认撤销', 'Revoke') : text('确认删除', 'Delete')}
+	cancelText={text('取消', 'Cancel')}
+	variant="danger"
+	onconfirm={() => void handleConfirmAction()}
+	oncancel={() => (confirmState = null)}
+/>
 
 <style>
 	.page-shell { display: grid; gap: 1rem; margin: 0 auto; max-width: 1380px; padding: 1.5rem; }

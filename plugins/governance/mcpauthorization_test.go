@@ -320,3 +320,9 @@ func TestPreMCPHookRefusesAConnectNameWithoutCoresMark(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, short, "a tool name alone is no connect call")
 }
+
+// TestIsMCPAllowedForUser_AllowsNoUser: virtual keys are the only thing this governance grants MCP
+// access to, so no user is allowed any MCP client.
+func TestIsMCPAllowedForUser_AllowsNoUser(t *testing.T) {
+	require.False(t, (&GovernancePlugin{}).IsMCPAllowedForUser(context.Background(), "alpha", "alice"))
+}

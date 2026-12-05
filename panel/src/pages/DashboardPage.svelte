@@ -5,7 +5,7 @@
 	import { TableSummary } from '@svadmin/ui';
 	import { displayError } from '../lib/forms';
 	import { requestJson } from '../lib/api';
-	import { bucketLatencyAverage, providerMetric, sumProviderMetric, weightedAverage } from '../lib/dashboard-metrics';
+	import { bucketLatencyAverage, providerMetric, sanitizeCsvCell, sumProviderMetric, weightedAverage } from '../lib/dashboard-metrics';
 	import { formatRankedCost, formatUsdCost } from '../lib/display-format';
 
 	type DashboardTab = 'overview' | 'providers' | 'models' | 'mcp' | 'dimensions';
@@ -70,8 +70,8 @@
 	function milliseconds(value: number): string { return `${value.toFixed(0)} ms`; }
 	function throughput(value: number): string { return `${value.toFixed(1)} ${i18n.locale === 'zh-CN' ? '令牌/秒' : 'tok/s'}`; }
 	function percentage(value: number): string { return `${value.toFixed(1)}%`; }
-	function isKnownFreeModel(row: Ranking): boolean {
-		return row.provider === 'Agnes-AI' && row.model === 'agnes-2.0-flash';
+	function isZeroCostModel(row: Ranking): boolean {
+		return typeof row.total_cost === 'number' && row.total_cost === 0 && (row.total_requests ?? 0) > 0;
 	}
 
 	function chartPoints(buckets: Bucket[], key: string): string {
@@ -133,7 +133,7 @@
 		if (!data) return;
 		const rows = modelRows.map((row) => [row.model, row.provider, row.total_requests, row.total_tokens, row.total_cost, row.success_rate, row.avg_latency, row.throughput]);
 		const csv = [['model', 'provider', 'requests', 'tokens', 'cost', 'success_rate', 'avg_latency_ms', 'throughput'], ...rows]
-			.map((row) => row.map((value) => `"${String(value ?? '').replace(/"/g, '""')}"`).join(',')).join('\n');
+			.map((row) => row.map(sanitizeCsvCell).join(',')).join('\n');
 		const link = document.createElement('a');
 		const objectUrl = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
 		link.href = objectUrl;
@@ -257,7 +257,7 @@
 {#snippet RankingTable(rows: Ranking[], nameKey: 'model' | 'provider' | 'name', i18n: ReturnType<typeof useTranslation>)}
 	<div class="table-wrap"><table><thead><tr><th>{i18n.t('elygate.name')}</th><th>{i18n.t('elygate.totalRequests')}</th><th>{i18n.t('elygate.tokenUsage')}</th><th>{i18n.t('elygate.totalCost')}</th><th>{i18n.t('elygate.successRate')}</th><th>{i18n.t('elygate.averageLatency')}</th><th>{i18n.t('elygate.throughput')}</th></tr></thead><tbody>
 		{#each rows as row, index (`${String(row[nameKey] ?? row.id ?? '')}:${index}`)}
-			<tr><td><strong>{String(row[nameKey] ?? row.id ?? '—')}</strong>{#if nameKey === 'model' && row.provider}<small>{row.provider}</small>{/if}</td><td>{integer(row.total_requests ?? 0)}</td><td>{compact(row.total_tokens ?? 0)}</td><td>{formatRankedCost(row.total_cost, nameKey === 'model' && isKnownFreeModel(row), i18n.locale)}</td><td>{row.success_rate === undefined ? '—' : percentage(row.success_rate)}</td><td>{row.avg_latency === undefined ? '—' : milliseconds(row.avg_latency)}</td><td>{row.throughput === undefined ? '—' : throughput(row.throughput)}</td></tr>
+			<tr><td><strong>{String(row[nameKey] ?? row.id ?? '—')}</strong>{#if nameKey === 'model' && row.provider}<small>{row.provider}</small>{/if}</td><td>{integer(row.total_requests ?? 0)}</td><td>{compact(row.total_tokens ?? 0)}</td><td>{formatRankedCost(row.total_cost, nameKey === 'model' && isZeroCostModel(row), i18n.locale)}</td><td>{row.success_rate === undefined ? '—' : percentage(row.success_rate)}</td><td>{row.avg_latency === undefined ? '—' : milliseconds(row.avg_latency)}</td><td>{row.throughput === undefined ? '—' : throughput(row.throughput)}</td></tr>
 		{:else}<tr><td colspan="7">{i18n.t('elygate.empty')}</td></tr>{/each}
 	</tbody></table></div>
 {/snippet}

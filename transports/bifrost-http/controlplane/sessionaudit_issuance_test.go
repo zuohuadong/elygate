@@ -14,6 +14,7 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	configtables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/encrypt"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/handlers"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/stretchr/testify/require"
@@ -23,12 +24,16 @@ import (
 
 func issuanceAuditTickets(t *testing.T, mode string) *handlers.WSTicketStore {
 	t.Helper()
+	live, err := livestore.New()
+	require.NoError(t, err)
+	t.Cleanup(live.Close)
 	var tickets *handlers.WSTicketStore
 	if mode == "signed" {
-		tickets = handlers.NewSignedWSTicketStore([]byte("issuance-test-signing-key"))
+		tickets, err = handlers.NewSignedWSTicketStore(live, []byte("issuance-test-signing-key"))
 	} else {
-		tickets = handlers.NewWSTicketStore()
+		tickets, err = handlers.NewWSTicketStore(live)
 	}
+	require.NoError(t, err)
 	t.Cleanup(tickets.Stop)
 	return tickets
 }
@@ -81,7 +86,8 @@ func TestDashboardIssuanceAuditRegisteredRoutes(t *testing.T) {
 				audit := NewHandler(store, nil)
 				routes := router.New()
 				middlewares := []schemas.BifrostHTTPMiddleware{auth.APIMiddleware(), audit.ManagementAuditMiddleware(logger)}
-				sessionHandler := handlers.NewSessionHandler(store.ConfigStoreWithSessionAudit(), tickets)
+				sessionHandler, err := handlers.NewSessionHandler(store.ConfigStoreWithSessionAudit(), tickets)
+				require.NoError(t, err)
 				if identity == "setup" {
 					sessionHandler.SetSetupLock(auth)
 					middlewares = append([]schemas.BifrostHTTPMiddleware{auth.SetupLockMiddleware()}, middlewares...)
@@ -198,7 +204,9 @@ func TestDashboardWSTicketAuditFailurePreservesUsableTicket(t *testing.T) {
 				}))
 				t.Cleanup(func() { cs.DB().Callback().Create().Remove("test:issuance-audit") })
 				routes := router.New()
-				handlers.NewSessionHandler(cs, tickets).RegisterRoutes(routes,
+				auditSessionHandler, err := handlers.NewSessionHandler(cs, tickets)
+				require.NoError(t, err)
+				auditSessionHandler.RegisterRoutes(routes,
 					auth.APIMiddleware(), NewHandler(store, nil).ManagementAuditMiddleware(logger))
 				started := time.Now()
 				response := issuanceAuditRequest(routes, "/api/session/ws-ticket", nil)
@@ -252,7 +260,8 @@ func TestDashboardSetupIssuanceAuditFailurePreservesCookie(t *testing.T) {
 	}))
 	t.Cleanup(func() { cs.DB().Callback().Create().Remove("test:setup-issuance-audit") })
 	routes := router.New()
-	sessionHandler := handlers.NewSessionHandler(cs, tickets)
+	sessionHandler, err := handlers.NewSessionHandler(cs, tickets)
+	require.NoError(t, err)
 	sessionHandler.SetSetupLock(auth)
 	sessionHandler.RegisterRoutes(routes, auth.SetupLockMiddleware(), auth.APIMiddleware(),
 		NewHandler(store, nil).ManagementAuditMiddleware(logger))

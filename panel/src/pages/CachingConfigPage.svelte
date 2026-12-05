@@ -3,6 +3,7 @@
 	import { onMount } from 'svelte';
 	import { useTranslation } from '@svadmin/core/i18n';
 	import { displayError } from '../lib/forms';
+	import { confirmAction } from '../lib/confirm.svelte';
 	import { getListPayload, isJsonRecord, requestJson, type JsonRecord } from '../lib/api';
 	import {
 		pluginConfigForMutation,
@@ -209,7 +210,7 @@
 	async function clearCache(kind: 'id' | 'key'): Promise<void> {
 		if (isMutating) return;
 		const value = (kind === 'id' ? cacheId : cacheKey).trim();
-		if (!value || !window.confirm(i18n.t('elygate.confirmAction'))) return;
+		if (!value || !(await confirmAction({ message: i18n.t('elygate.confirmAction'), variant: 'danger' }))) return;
 		isClearing = true;
 		try {
 			await requestJson(`/api/cache/${kind === 'id' ? 'clear' : 'clear-by-key'}/${encodeURIComponent(value)}`, { method: 'DELETE' });

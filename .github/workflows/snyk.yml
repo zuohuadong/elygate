@@ -68,9 +68,10 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
         with:
-          go-version: "1.27.3"
+          go-version: "1.27.4"
           cache-dependency-path: |
             cli/go.sum
+            cmd/e2eseed/go.sum
             core/go.sum
             framework/go.sum
             plugins/*/go.sum
@@ -160,9 +161,10 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
         with:
-          go-version: "1.27.3"
+          go-version: "1.27.4"
           cache-dependency-path: |
             cli/go.sum
+            cmd/e2eseed/go.sum
             core/go.sum
             framework/go.sum
             plugins/*/go.sum

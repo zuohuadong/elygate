@@ -20,6 +20,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/webhooks"
 	"github.com/maximhq/bifrost/plugins/logging"
@@ -177,10 +178,12 @@ func TestBudgetWebhookMonitorPersistentRetryRecovery(t *testing.T) {
 
 	// Reload the persisted endpoint just as a fresh process does; no mock queue or history store.
 	newDispatcher := func(runnerID string) *webhooks.Dispatcher {
-		persisted, err := cs.GetWebhookEndpointByID(ctx, endpoint.ID)
+		live, err := livestore.New()
 		require.NoError(t, err)
+		t.Cleanup(live.Close)
 		resolver := &lib.Config{ConfigStore: cs, LogsStore: logs}
-		resolver.SetWebhookEndpoint(persisted)
+		require.NoError(t, resolver.AttachLiveStore(live))
+		require.NoError(t, live.LoadAll(ctx, cs.DB()))
 		dispatcher := webhooks.NewDispatcher(ctx, runnerID, 24*time.Hour, cs, logs, resolver, logger)
 		t.Cleanup(dispatcher.Stop)
 		dispatcher.Start()

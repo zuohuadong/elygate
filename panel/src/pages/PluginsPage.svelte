@@ -4,6 +4,7 @@
 	import { useTranslation } from '@svadmin/core/i18n';
 	import { isJsonRecord, requestJson } from '../lib/api';
 	import { displayError } from '../lib/forms';
+	import { confirmAction } from '../lib/confirm.svelte';
 	import {
 		buildCreatePluginPayload,
 		buildPluginMutationPayload,
@@ -194,7 +195,7 @@
 	}
 
 	async function remove(plugin: ManagedPlugin): Promise<void> {
-		if (!plugin.isCustom || busyName || !window.confirm(text(`确认删除自定义插件 ${plugin.name}？`, `Delete custom plugin ${plugin.name}?`))) return;
+		if (!plugin.isCustom || busyName || !(await confirmAction({ message: text(`确认删除自定义插件 ${plugin.name}？`, `Delete custom plugin ${plugin.name}?`), variant: 'danger' }))) return;
 		busyName = plugin.name; error = ''; notice = '';
 		try {
 			await requestJson<unknown>(`/api/plugins/${encodeURIComponent(plugin.name)}`, { method: 'DELETE' });

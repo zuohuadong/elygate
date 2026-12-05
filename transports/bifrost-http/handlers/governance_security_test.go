@@ -19,6 +19,7 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/encrypt"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 	"gorm.io/gorm"
@@ -38,7 +39,7 @@ func (f governanceAuthorizerFunc) Authorize(ctx context.Context, principal Admin
 	return f(ctx, principal, action, resource)
 }
 
-func (m *auditTestGovernanceManager) ReloadVirtualKey(ctx context.Context, id string) (*configstoreTables.TableVirtualKey, error) {
+func (m *auditTestGovernanceManager) ReloadVirtualKey(ctx context.Context, id string, _ ...livestore.RefreshOption) (*configstoreTables.TableVirtualKey, error) {
 	m.reloadCalls++
 	if m.failReloadCall > 0 && m.reloadCalls == m.failReloadCall {
 		return nil, context.Canceled
@@ -133,7 +134,7 @@ func TestGovernanceSignedAuditEmitsUpstreamChangesAfterCommit(t *testing.T) {
 				createGovernanceAuditTestVirtualKey(t, store, "vk-change-a", "sk-bf-change-a")
 				createGovernanceAuditTestVirtualKey(t, store, "vk-change-b", "sk-bf-change-b")
 				if runtimeFailure {
-					manager := h.governanceManager.(*auditTestGovernanceManager)
+					manager := h.manager.(*auditTestGovernanceManager)
 					manager.failReloadCall = 1
 					manager.removeVirtualKeyErr = context.Canceled
 				}
@@ -926,7 +927,7 @@ func TestGovernanceAuditBootstrapPreservesPreKeyringHistoryAcrossRotation(t *tes
 	require.NoError(t, store.DB().Model(&configstoreTables.TableGovernanceAuditPublicKey{}).Count(&publicKeyCount).Error)
 	require.Zero(t, publicKeyCount)
 
-	bootstrapped, err := NewGovernanceHandler(handler.governanceManager, store, nil, nil, nil, nil)
+	bootstrapped, err := NewGovernanceHandler(handler.manager, store, nil, nil, nil, nil)
 	require.NoError(t, err)
 	require.NoError(t, store.DB().Model(&configstoreTables.TableGovernanceAuditPublicKey{}).Count(&publicKeyCount).Error)
 	require.Equal(t, int64(1), publicKeyCount)
@@ -950,7 +951,7 @@ func TestGovernanceAuditBootstrapAllowsMissingEncryptionKey(t *testing.T) {
 	encrypt.Init("", &mockLogger{})
 	require.NoError(t, store.DB().Where("1 = 1").Delete(&configstoreTables.TableGovernanceAuditPublicKey{}).Error)
 
-	bootstrapped, err := NewGovernanceHandler(handler.governanceManager, store, nil, nil, nil, nil)
+	bootstrapped, err := NewGovernanceHandler(handler.manager, store, nil, nil, nil, nil)
 	require.NoError(t, err)
 	require.Nil(t, bootstrapped.audit)
 	r := router.New()
@@ -1049,7 +1050,7 @@ func TestGovernanceAuditConcurrentAppendMaintainsContinuousChain(t *testing.T) {
 func TestGovernanceVirtualKeyCommittedReloadFailuresReturnReceipt(t *testing.T) {
 	t.Run("create", func(t *testing.T) {
 		handler, store, r := setupGovernanceAuditHandler(t)
-		manager := handler.governanceManager.(*auditTestGovernanceManager)
+		manager := handler.manager.(*auditTestGovernanceManager)
 		manager.failReloadCall = 1
 		ctx := performGovernanceAuditRequest(r, fasthttp.MethodPost, "/api/governance/virtual-keys", `{"name":"Committed create"}`, true)
 		require.Equal(t, fasthttp.StatusInternalServerError, ctx.Response.StatusCode(), string(ctx.Response.Body()))
@@ -1065,11 +1066,11 @@ func TestGovernanceVirtualKeyCommittedReloadFailuresReturnReceipt(t *testing.T) 
 		require.Equal(t, int64(1), count)
 	})
 
-	t.Run("update second reload", func(t *testing.T) {
+	t.Run("update reload", func(t *testing.T) {
 		handler, store, r := setupGovernanceAuditHandler(t)
 		createGovernanceAuditTestVirtualKey(t, store, "vk-committed-update", "sk-bf-committed-update")
-		manager := handler.governanceManager.(*auditTestGovernanceManager)
-		manager.failReloadCall = 2
+		manager := handler.manager.(*auditTestGovernanceManager)
+		manager.failReloadCall = 1
 		ctx := performGovernanceAuditRequest(r, fasthttp.MethodPut, "/api/governance/virtual-keys/vk-committed-update", `{"name":"Committed update"}`, true)
 		require.Equal(t, fasthttp.StatusInternalServerError, ctx.Response.StatusCode(), string(ctx.Response.Body()))
 		var response struct {

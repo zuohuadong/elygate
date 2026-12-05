@@ -4,6 +4,7 @@
 	import { useTranslation } from '@svadmin/core/i18n';
 	import { getListPayload, getTotal, isJsonRecord, requestJson, type JsonRecord } from '../lib/api';
 	import { displayError } from '../lib/forms';
+	import { confirmAction } from '../lib/confirm.svelte';
 	import { formatPagination, formatUsdCost } from '../lib/display-format';
 	import { resetDurationLabel } from '../lib/governance-management';
 	import { buildModelLimitPayload, ModelLimitError, type BudgetDraft, type ModelLimitDraft } from '../lib/model-limits';
@@ -209,7 +210,7 @@
 	}
 
 	async function remove(record: ModelConfig): Promise<void> {
-		if (isSaving || isRemoving(record.id) || !window.confirm(i18n.t('elygate.confirmDeleteModelLimit').replace('{model}', record.model_name))) return;
+		if (isSaving || isRemoving(record.id) || !(await confirmAction({ message: i18n.t('elygate.confirmDeleteModelLimit').replace('{model}', record.model_name), variant: 'danger' }))) return;
 		if (editing?.id === record.id) finishClosingModal();
 		removingIds = [...removingIds, record.id];
 		error = '';

@@ -10,6 +10,7 @@ import (
 	"github.com/maximhq/bifrost/core/relay"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/controlplane"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/handlers"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
@@ -42,6 +43,10 @@ func TestRelayRoutesHonorApplicationBindingRevocation(t *testing.T) {
 		ConfigStore: cs, ClientConfig: &configstore.ClientConfig{},
 		WebSocketConfig: wsConfig,
 	}
+	live, err := livestore.New()
+	require.NoError(t, err)
+	t.Cleanup(live.Close)
+	require.NoError(t, cfg.AttachLiveStore(live))
 	client, err := bifrost.Init(ctx, schemas.BifrostConfig{Account: lib.NewBaseAccount(cfg), Logger: noopTestLogger{}})
 	require.NoError(t, err)
 	t.Cleanup(client.Shutdown)

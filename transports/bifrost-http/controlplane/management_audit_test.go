@@ -18,6 +18,7 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	configtables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/encrypt"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/plugins/routing/complexity"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/handlers"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
@@ -64,7 +65,9 @@ func TestDashboardSessionAuditRegisteredLoginLogout(t *testing.T) {
 	r := router.New()
 	audit := NewHandler(store, nil)
 	audit.RegisterRoutes(r, auth.APIMiddleware())
-	handlers.NewSessionHandler(store.ConfigStoreWithSessionAudit(), nil).RegisterRoutes(r,
+	sessionHandler, err := handlers.NewSessionHandler(store.ConfigStoreWithSessionAudit(), nil)
+	require.NoError(t, err)
+	sessionHandler.RegisterRoutes(r,
 		auth.APIMiddleware(), audit.ManagementAuditMiddleware(testLogger))
 	for _, body := range []string{
 		`{"username":"forged-session-actor","password":"dashboard-test-password"}`,
@@ -134,7 +137,7 @@ func TestDashboardSessionAuditRegisteredLoginLogout(t *testing.T) {
 		require.Equal(t, "sha256:"+encrypt.HashSHA256(token), event.ResourceID)
 	}
 	require.Equal(t, 401, readAudit("Bearer "+token).Response.StatusCode())
-	feed := readAudit("Basic " + base64.StdEncoding.EncodeToString([]byte("dashboard-admin:dashboard-test-password")))
+	feed := readAudit("Bearer " + base64.StdEncoding.EncodeToString([]byte("dashboard-admin:dashboard-test-password")))
 	require.Equal(t, 200, feed.Response.StatusCode())
 	var payload struct {
 		Data []AuditEvent `json:"data"`
@@ -220,7 +223,9 @@ func TestDashboardSessionAuditLoginResponseOnAuditFailure(t *testing.T) {
 	}))
 	t.Cleanup(func() { cs.DB().Callback().Create().Remove("test:session-response") })
 	r := router.New()
-	handlers.NewSessionHandler(store.ConfigStoreWithSessionAudit(), nil).RegisterRoutes(r)
+	sessionHandler, err := handlers.NewSessionHandler(store.ConfigStoreWithSessionAudit(), nil)
+	require.NoError(t, err)
+	sessionHandler.RegisterRoutes(r)
 	response := dashboardSessionRequest(r, "/api/session/login", `{"username":"admin","password":"session-test-password"}`, "")
 	require.Equal(t, 500, response.Response.StatusCode())
 	require.Empty(t, response.Response.Header.PeekCookie("token"))
@@ -318,7 +323,9 @@ func TestDashboardSessionAuditPersistsAfterReopen(t *testing.T) {
 	auth, err := handlers.InitAuthMiddleware(cs, nil, nil, "")
 	require.NoError(t, err)
 	r := router.New()
-	handlers.NewSessionHandler(store.ConfigStoreWithSessionAudit(), nil).RegisterRoutes(r,
+	sessionHandler, err := handlers.NewSessionHandler(store.ConfigStoreWithSessionAudit(), nil)
+	require.NoError(t, err)
+	sessionHandler.RegisterRoutes(r,
 		auth.APIMiddleware(), NewHandler(store, nil).ManagementAuditMiddleware(testLogger))
 	require.Equal(t, 401, dashboardSessionRequest(r, "/api/session/login", `{"username":"unknown"}`, "").Response.StatusCode())
 	const token = "persistent-dashboard-session"
@@ -626,7 +633,7 @@ func (m *routingAuditTestManager) reload() error {
 	return m.reloadErr
 }
 
-func (m *routingAuditTestManager) ReloadRoutingRule(context.Context, string) error {
+func (m *routingAuditTestManager) ReloadRoutingRule(context.Context, string, ...livestore.RefreshOption) error {
 	return m.reload()
 }
 
@@ -654,11 +661,7 @@ func TestManagementRoutingAuditAfterPersistence(t *testing.T) {
 	handlers.SetLogger(testLogger)
 	passwordHash, err := encrypt.Hash("routing-test-password")
 	require.NoError(t, err)
-	auth := &handlers.AuthMiddleware{}
-	auth.UpdateAuthConfig(&configstore.AuthConfig{
-		IsEnabled: true, AdminUserName: schemas.NewSecretVar("routing-admin"), AdminPassword: schemas.NewSecretVar(passwordHash),
-	})
-	authorization := "Basic " + base64.StdEncoding.EncodeToString([]byte("routing-admin:routing-test-password"))
+	authorization := "Bearer " + base64.StdEncoding.EncodeToString([]byte("routing-admin:routing-test-password"))
 	customConfig := complexity.DefaultAnalyzerConfig()
 	customConfig.TierBoundaries.SimpleMedium = 0.12
 	updateConfig := complexity.DefaultAnalyzerConfig()
@@ -678,6 +681,11 @@ func TestManagementRoutingAuditAfterPersistence(t *testing.T) {
 			for _, outcome := range []string{"success", "reload-error", "reload-panic", "write-error", "audit-error"} {
 				t.Run(outcome, func(t *testing.T) {
 					store, cs := testControlPlaneStore(t)
+					auth, err := handlers.InitAuthMiddleware(cs, nil, nil, "")
+					require.NoError(t, err)
+					auth.UpdateAuthConfig(&configstore.AuthConfig{
+						IsEnabled: true, AdminUserName: schemas.NewSecretVar("routing-admin"), AdminPassword: schemas.NewSecretVar(passwordHash),
+					})
 					require.NoError(t, cs.CreateRoutingRule(ctx, &configtables.TableRoutingRule{
 						ID: "routing-audit", Name: "original-rule", Scope: "global", CelExpression: "true",
 						Targets: []configtables.TableRoutingTarget{{Weight: 1}},
@@ -751,7 +759,11 @@ func TestManagementRoutingAuditAfterPersistence(t *testing.T) {
 					case "audit-error":
 						require.Empty(t, payload.Data)
 						require.Equal(t, "failed", string(response.Response.Header.Peek(lib.HeaderAuditStatus)))
-						require.Contains(t, string(response.Response.Body()), "restart bifrost")
+						if mutation.resourceType == "routing_rule" {
+							require.Contains(t, string(response.Response.Body()), "saved_not_applied")
+						} else {
+							require.Contains(t, string(response.Response.Body()), "restart bifrost")
+						}
 					default:
 						require.Len(t, payload.Data, 1)
 						require.Equal(t, mutation.action, payload.Data[0].Action)
@@ -777,7 +789,7 @@ type promptAuditReloader struct {
 	panicReload bool
 }
 
-func (r *promptAuditReloader) ReloadPromptCache(context.Context) error {
+func (r *promptAuditReloader) RefreshPrompts(context.Context, []string, bool, ...livestore.RefreshOption) error {
 	r.calls++
 	if r.panicReload {
 		panic("prompt audit reload unavailable")
@@ -879,19 +891,20 @@ func failPromptAuditWrites(t *testing.T, cs configstore.ConfigStore, outcome str
 func TestManagementPromptAuditAfterPersistence(t *testing.T) {
 	testLogger := bifrost.NewDefaultLogger(schemas.LogLevelError)
 	handlers.SetLogger(testLogger)
-	hash, err := encrypt.Hash("prompt-audit-test-password")
+	passwordHash, err := encrypt.Hash("prompt-audit-test-password")
 	require.NoError(t, err)
-	auth := &handlers.AuthMiddleware{}
-	auth.UpdateAuthConfig(&configstore.AuthConfig{
-		IsEnabled: true, AdminUserName: schemas.NewSecretVar("prompt-admin"), AdminPassword: schemas.NewSecretVar(hash),
-	})
-	authorization := "Basic " + base64.StdEncoding.EncodeToString([]byte("prompt-admin:prompt-audit-test-password"))
+	authorization := "Bearer " + base64.StdEncoding.EncodeToString([]byte("prompt-admin:prompt-audit-test-password"))
 	// Cases: all eleven reload-producing routes; committed success/panic, rejected writes, audit failure during panic.
 	for index, spec := range promptAuditMutations(1, 1) {
 		t.Run(spec.name, func(t *testing.T) {
 			for _, outcome := range []string{"success", "reload-panic", "write-error", "audit-error-panic"} {
 				t.Run(outcome, func(t *testing.T) {
 					store, cs := testControlPlaneStore(t)
+					auth, err := handlers.InitAuthMiddleware(cs, nil, nil, "")
+					require.NoError(t, err)
+					auth.UpdateAuthConfig(&configstore.AuthConfig{
+						IsEnabled: true, AdminUserName: schemas.NewSecretVar("prompt-admin"), AdminPassword: schemas.NewSecretVar(passwordHash),
+					})
 					version, session := seedPromptAudit(t, cs)
 					mutation := promptAuditMutations(version, session)[index]
 					before := promptAuditStoredSnapshot(t, cs)
@@ -902,7 +915,9 @@ func TestManagementPromptAuditAfterPersistence(t *testing.T) {
 					audit := NewHandler(store, nil)
 					routes := router.New()
 					audit.RegisterRoutes(routes, auth.APIMiddleware())
-					handlers.NewPromptsHandler(cs, reloader).RegisterRoutes(routes,
+					promptsHandler, err := handlers.NewPromptsHandler(cs, reloader)
+					require.NoError(t, err)
+					promptsHandler.RegisterRoutes(routes,
 						handlers.RecoveryMiddleware(handlers.NewCorsMiddleware(&lib.Config{})),
 						auth.APIMiddleware(), audit.ManagementAuditMiddleware(testLogger))
 					require.Equal(t, 401, promptAuditRequest(routes, mutation, "").Response.StatusCode())

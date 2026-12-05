@@ -74,10 +74,11 @@ func TestRoutingStartupUnmanagedPluginKeepsStoreLoading(t *testing.T) {
 	require.NoError(t, store.CreateRoutingRule(t.Context(), &tables.TableRoutingRule{
 		ID: "file-owned", Name: "File owned", Scope: "global", Enabled: new(true), CelExpression: "true",
 	}))
-	plugin, err := initRoutingPlugin(t.Context(), nil, &lib.Config{ConfigStore: store}, routing.NewMockGovernance())
+	live := liveStoreForTest(t)
+	require.NoError(t, live.LoadAll(t.Context(), store.DB()))
+	plugin, err := initRoutingPlugin(t.Context(), nil, &lib.Config{ConfigStore: store, LiveStore: live}, routing.NewMockGovernance())
 	require.NoError(t, err)
 	defer func() { require.NoError(t, plugin.Cleanup()) }()
-	require.Equal(t, 1, store.ruleReads)
 	require.Equal(t, "file-owned", plugin.GetRuleStore().GetAllRules(t.Context())[0].ID)
 }
 

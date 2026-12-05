@@ -160,11 +160,13 @@ describe('panel issue regressions', () => {
 		expect(source).not.toContain('bind:value={form.rateLimit}');
 	});
 
-	test('virtual key editor preserves a team and its parent customer together', async () => {
+	test('virtual key editor preserves all upstream owner types and omits unchanged ownership', async () => {
 		const source = await Bun.file(new URL('../pages/VirtualKeysPage.svelte', import.meta.url)).text();
-		expect(source).not.toContain("throw new Error(i18n.t('elygate.teamCustomerConflict'))");
-		expect(source).toContain("team_id: editing ? (form.teamId.trim() || null) : (form.teamId.trim() || undefined)");
-		expect(source).toContain("customer_id: editing ? (form.customerId.trim() || null) : (form.customerId.trim() || undefined)");
+		expect(source).toContain('virtualKeyOwnerForForm(record)');
+		expect(source).toContain('virtualKeyOwnerForPayload(form.owner, editing)');
+		expect(source).toContain('value="business_unit_id"');
+		expect(source).not.toContain('team_id: editing ?');
+		expect(source).not.toContain('customer_id: editing ?');
 	});
 
 	test('dashboard CSV uses a mounted link and releases the object URL asynchronously', async () => {

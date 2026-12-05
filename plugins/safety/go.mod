@@ -1,8 +1,8 @@
 module github.com/maximhq/bifrost/plugins/safety
 
-go 1.26.5
+go 1.27.4
 
-require github.com/maximhq/bifrost/core v1.7.9
+require github.com/maximhq/bifrost/core v1.17.0
 
 require (
 	github.com/bahlo/generic-list-go v0.2.0 // indirect

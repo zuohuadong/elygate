@@ -152,12 +152,16 @@ func TestDashboardWSTicketIssuanceAuditProducer(t *testing.T) {
 	// Cases: memory/signed issuance, auth-off dummy session, missing identity/store.
 	for _, state := range []string{"memory", "signed", "auth disabled", "missing identity", "missing store"} {
 		t.Run(state, func(t *testing.T) {
-			tickets := NewWSTicketStore()
-			t.Cleanup(tickets.Stop)
+			live := liveStoreForTest(t)
+			var tickets *WSTicketStore
+			var err error
 			if state == "signed" {
-				tickets = NewSignedWSTicketStore([]byte("session-audit-test-signing-key"))
-				t.Cleanup(tickets.Stop)
+				tickets, err = NewSignedWSTicketStore(live, []byte("session-audit-test-signing-key"))
+			} else {
+				tickets, err = NewWSTicketStore(live)
 			}
+			require.NoError(t, err)
+			t.Cleanup(tickets.Stop)
 			handler := &SessionHandler{wsTicketStore: tickets}
 			request := &fasthttp.RequestCtx{}
 			sessionToken := "ws-issuance-test-session"
@@ -229,12 +233,16 @@ func BenchmarkDashboardIssuanceAudit(b *testing.B) {
 			setupToken := "benchmark-setup-token"
 			auth := &AuthMiddleware{}
 			auth.setupToken.Store(&setupToken)
-			tickets := NewWSTicketStore()
-			b.Cleanup(tickets.Stop)
+			live := liveStoreForTest(b)
+			var tickets *WSTicketStore
+			var err error
 			if variant == "ws-signed" {
-				tickets = NewSignedWSTicketStore([]byte("benchmark-ticket-signing-key"))
-				b.Cleanup(tickets.Stop)
+				tickets, err = NewSignedWSTicketStore(live, []byte("benchmark-ticket-signing-key"))
+			} else {
+				tickets, err = NewWSTicketStore(live)
 			}
+			require.NoError(b, err)
+			b.Cleanup(tickets.Stop)
 			handler := &SessionHandler{setupLock: auth, wsTicketStore: tickets}
 			request := &fasthttp.RequestCtx{}
 			request.Request.Header.Set(SetupTokenHeader, setupToken)

@@ -5,14 +5,14 @@ contracts and capability boundaries are documented in [PARITY.md](PARITY.md).
 
 ## SVAdmin Dependencies
 
-Versions verified against the npm `latest` tags on 2026-10-31:
+Versions verified against `@svadmin` releases on 2026-12-05:
 
 | Package | Version |
 | --- | --- |
-| `@svadmin/core` | `0.67.0` |
-| `@svadmin/ui` | `0.102.0` |
+| `@svadmin/core` | `0.84.5` |
+| `@svadmin/ui` | `0.139.0` |
 
-The UI peer dependency requires `@svadmin/core ^0.67.0`. Both packages share
+The UI peer dependency aligns with `@svadmin/core` `0.84.5`. Both packages share
 the panel's Svelte and TanStack Query instances; keep the Vite dependency
 optimization exclusions when upgrading.
 
@@ -21,10 +21,12 @@ The earlier localization, resource visibility, search, shortcut, logo and
 settings fixes are upstream; regression tests inspect the installed package
 instead of carrying a local `dist` patch.
 
-Config pages, shared settings fields and the model list reuse SVAdmin's default
-page, form, table, feedback and pagination components. The panel retains its
-backend serializers, unknown config fields, redacted credentials, JSON mode
-and request-race guards. Restart notices remain visible alongside save errors.
+Config pages, shared settings fields, confirmations (`ConfirmDialog`) and the
+model list reuse SVAdmin's default page, form, table, dialog, feedback and
+pagination components; all legacy `window.confirm` prompts are replaced by a
+centralized `@svadmin/ui` `ConfirmDialog`. The panel retains its backend
+serializers, unknown config fields, redacted credentials, JSON mode and
+request-race guards. Restart notices remain visible alongside save errors.
 
 ## Local Validation
 

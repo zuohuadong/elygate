@@ -9,6 +9,7 @@ import (
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/stretchr/testify/require"
@@ -32,15 +33,29 @@ func (a *virtualKeyHTTPTestAccount) GetConfigForProvider(schemas.ModelProvider) 
 	return nil, errors.New("provider config must not be selected for a rejected virtual key")
 }
 
+func (a *virtualKeyHTTPTestAccount) GetConfiguredMCPClients() ([]string, error) {
+	return nil, nil
+}
+
+func (a *virtualKeyHTTPTestAccount) GetConfigForMCPClient(string) (*schemas.MCPClientConfig, error) {
+	return nil, errors.New("MCP client config must not be selected for a rejected virtual key")
+}
+
+func (a *virtualKeyHTTPTestAccount) GetConfigForMCPClientByName(string) (*schemas.MCPClientConfig, error) {
+	return nil, errors.New("MCP client config must not be selected for a rejected virtual key")
+}
+
 func TestChatCompletionRejectsForgedVirtualKeyBeforeProviderSelection(t *testing.T) {
 	account := &virtualKeyHTTPTestAccount{}
 	logger := governance.NewMockLogger()
+	live, err := livestore.New()
+	require.NoError(t, err)
+	t.Cleanup(live.Close)
 	store, err := governance.NewLocalGovernanceStore(
 		t.Context(),
 		logger,
 		nil,
-		&configstore.GovernanceConfig{},
-		nil,
+		live,
 		nil,
 	)
 	require.NoError(t, err)
@@ -53,7 +68,7 @@ func TestChatCompletionRejectsForgedVirtualKeyBeforeProviderSelection(t *testing
 		nil,
 		nil,
 		nil,
-		nil,
+		live,
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
@@ -81,7 +96,9 @@ func TestChatCompletionRejectsForgedVirtualKeyBeforeProviderSelection(t *testing
 		t.Run(tc.name, func(t *testing.T) {
 			r := router.New()
 			config := &lib.Config{ClientConfig: &configstore.ClientConfig{AllowDirectKeys: true}}
-			NewInferenceHandler(nil, client, config).RegisterRoutes(r, VirtualKeyValidationMiddleware(store))
+			inferenceHandler, err := NewInferenceHandler(nil, client, config)
+			require.NoError(t, err)
+			inferenceHandler.RegisterRoutes(r, VirtualKeyValidationMiddleware(store))
 
 			ctx := &fasthttp.RequestCtx{}
 			ctx.Request.Header.SetMethod(fasthttp.MethodPost)

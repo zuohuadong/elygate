@@ -4,6 +4,7 @@
 	import { useTranslation } from '@svadmin/core/i18n';
 	import { getListPayload, requestJson, type JsonRecord } from '../lib/api';
 	import { displayError } from '../lib/forms';
+	import { confirmAction } from '../lib/confirm.svelte';
 	import { columnValueFor } from '../lib/columns';
 	import {
 		ALLOWED_LOGO_MIME_TYPES,
@@ -110,7 +111,7 @@
 		finally { busyId = ''; }
 	}
 	async function removeMapping(record: JsonRecord): Promise<void> {
-		const id = idOf(record); if (!id || busyId || !window.confirm(text(`确认删除 ${titleOf(record)} 的映射？`, `Delete the mapping for ${titleOf(record)}?`))) return;
+		const id = idOf(record); if (!id || busyId || !(await confirmAction({ message: text(`确认删除 ${titleOf(record)} 的映射？`, `Delete the mapping for ${titleOf(record)}?`), variant: 'danger' }))) return;
 		busyId = id; error = '';
 		try { await requestJson<unknown>(`/api/logs/user-agent-mappings/${encodeURIComponent(id)}`, { method: 'DELETE' }); notice = text('映射已删除。', 'Mapping deleted.'); await load(); }
 		catch (cause) { error = displayError(cause, text('删除失败。', 'Failed to delete.')); }

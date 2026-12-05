@@ -14,6 +14,7 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	configtables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/encrypt"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/handlers"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/stretchr/testify/require"
@@ -106,13 +107,18 @@ func TestDashboardSessionFlushAuditConfigRoutes(t *testing.T) {
 			require.NoError(t, cs.UpdateClientConfig(ctx, &initialClient))
 			client, err := cs.GetClientConfig(ctx)
 			require.NoError(t, err)
+			live, err := livestore.New()
+			require.NoError(t, err)
+			t.Cleanup(live.Close)
 			cfg := &lib.Config{ConfigStore: cs, ClientConfig: client}
+			require.NoError(t, cfg.AttachLiveStore(live))
 			manager := dashboardFlushConfigManager{config: cfg, auth: auth}
 			if tc.failure == "save" {
 				manager.saveErr = errors.New("auth save failed")
 			}
 			injectDashboardFlushFailure(t, cs, tc.failure)
-			handler := handlers.NewConfigHandler(manager, cfg)
+			handler, err := handlers.NewConfigHandler(manager, struct{ handlers.PluginManager }{}, cfg)
+			require.NoError(t, err)
 			flusherCalls := 0
 			handler.SetSessionFlusher(func(request *fasthttp.RequestCtx) error {
 				flusherCalls++
@@ -183,7 +189,7 @@ func TestDashboardSessionFlushAuditConfigRoutes(t *testing.T) {
 					}
 				}
 			}
-			if tc.wantFlusherCalls == 1 || tc.name == "unchanged" {
+			if tc.wantFlusherCalls == 1 {
 				require.Equal(t, 1, authEvents, "flush failure must not erase the saved-config audit")
 			} else {
 				require.Zero(t, authEvents)

@@ -2,220 +2,282 @@ package rules
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"sort"
 	"sync"
 	"sync/atomic"
 
 	"github.com/google/cel-go/cel"
 	"github.com/maximhq/bifrost/core/schemas"
-	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/maximhq/bifrost/framework/routing"
 )
 
-// globalScope is the scope name for rules that apply to every request.
-const globalScope = "global"
+// Names of the store's tables. A process runs one routing plugin, since the plugins API does not
+// create, change or delete it, so the names are fixed.
+const (
+	ruleScopesTable   = "routing_rule_scopes"
+	ruleProgramsTable = "routing_rule_programs"
+)
 
-// Store owns the in-memory routing rule set and the compiled CEL programs derived
-// from it. Rules are grouped by scope so evaluation walks the scope chain with one map
-// lookup per level, and each group is kept sorted by priority ASC (0 is highest) so the
-// evaluator can take the first match without re-sorting per request.
-type Store interface {
-	// HasRules reports whether any rule is cached. It is the per-request gate: when it
-	// returns false the request skips rule evaluation entirely.
-	HasRules(ctx context.Context) bool
-	// GetAllRules returns every cached rule, sorted by priority ascending and, within a
-	// priority, newest first. Returned rule objects are read-only.
-	GetAllRules(ctx context.Context) []*configstoreTables.TableRoutingRule
-	// GetScopedRules returns the enabled rules for one scope level, priority ASC.
-	// Returned rules and slices are read-only; edit through UpsertRule instead.
-	GetScopedRules(ctx context.Context, scope string, scopeID string) []*configstoreTables.TableRoutingRule
-	// GetProgram returns the compiled CEL program for a rule, compiling and caching on
-	// first use.
-	GetProgram(ctx context.Context, rule *configstoreTables.TableRoutingRule) (cel.Program, error)
-	// UpsertRule replaces a rule in the cache, moving it between scopes when its scope
-	// changed, and recompiles its program.
-	UpsertRule(ctx context.Context, rule *configstoreTables.TableRoutingRule) error
-	// DeleteRule drops a rule and its compiled program from the cache.
-	DeleteRule(ctx context.Context, id string) error
+// Store serves the routing rules the live store holds, and the CEL programs compiled from them.
+// Each change from the live store also builds an immutable copy-on-write generation so concurrent
+// evaluations pin one rule/program generation and managed releases swap policies atomically.
+type Store struct {
+	live     *livestore.Store
+	rules    *livestore.Collection[registry.RoutingRule]
+	scopes   *livestore.Table[string, []*configstoreTables.TableRoutingRule]
+	programs *livestore.Table[string, *compiledRule]
+	cancel   func()
+
+	mu   sync.Mutex   // serializes scope view rebuilds, so held counts the views exactly
+	held atomic.Int64 // scope views held: zero exactly when there are no rules
+
+	celEnv *cel.Env // one CEL environment for every compilation
+	logger schemas.Logger
+	gen    *generationCore
 }
 
-// ReadStore is the read-only part of Store used by one routing evaluation.
-// Returned slices and rule objects are borrowed and must not be modified.
-type ReadStore interface {
-	GetScopedRules(ctx context.Context, scope string, scopeID string) []*configstoreTables.TableRoutingRule
-	GetProgram(ctx context.Context, rule *configstoreTables.TableRoutingRule) (cel.Program, error)
+// compiledRule is a rule's compiled program, the expression it was compiled from, and whether that
+// expression reads complexity_tier, which decides whether evaluating it may need the complexity
+// analyzer.
+type compiledRule struct {
+	expr                 string
+	program              cel.Program
+	referencesComplexity bool
 }
 
-// Snapshotter lets an evaluator pin one immutable rule/program generation.
-// Stores that do not implement it retain the historical per-read behavior.
-type Snapshotter interface {
-	Snapshot() ReadStore
-}
-
-// ChainMaxDepthUpdater opts a Store into generation-managed depth updates.
-// Stores that do not implement it retain the Engine pointer contract.
-type ChainMaxDepthUpdater interface {
-	UpdateChainMaxDepth(depth int) error
-}
-
-type routingGenerationContextKey struct{}
-
-type compiledProgram struct {
-	expression string
-	program    cel.Program
-	err        error
-}
-
-type ruleGeneration struct {
-	owner         *LocalStore
-	enabledScopes map[string][]*configstoreTables.TableRoutingRule
-	allRules      []*configstoreTables.TableRoutingRule
-	programs      map[string]compiledProgram
-	chainMaxDepth int // zero leaves depth management to the Engine caller
-}
-
-// LocalStore is the in-process Store implementation. Writers build a complete
-// copy-on-write generation and publish it once; readers only load the atomic
-// pointer and never observe a partially updated scope or program cache.
-type LocalStore struct {
-	current       atomic.Pointer[ruleGeneration]
-	writer        sync.Mutex
-	admissionOpen bool
-	policyManaged bool
-	adHoc         sync.Map // string -> compiledProgram for direct GetProgram callers
-
-	celEnv         *cel.Env // Singleton CEL environment reused for all compilations
-	logger         schemas.Logger
-	programOptions []cel.ProgramOption
-}
-
-// NewSimulationStore creates an empty, isolated cache with bounded CEL evaluation.
-// It is never installed in the live routing plugin.
-func NewSimulationStore(ctx context.Context, logger schemas.Logger) (*LocalStore, error) {
-	store, err := NewLocalStore(ctx, logger, nil)
-	if err != nil {
-		return nil, err
-	}
-	store.programOptions = []cel.ProgramOption{cel.CostLimit(10000)}
-	return store, nil
-}
-
-// NewLocalStore builds the rule cache and warms it from configStore. Every rule's CEL
-// program is compiled up front so the first request that matches a rule does not pay
-// compilation latency. With no config store there are no rules to serve, and the plugin
-// short-circuits on every request.
-func NewLocalStore(ctx context.Context, logger schemas.Logger, configStore configstore.ConfigStore) (*LocalStore, error) {
+// NewStore serves the routing rules of live. It compiles every rule's program up front, so the
+// first request a rule matches does not pay for compilation, and keeps the scope views and
+// programs current as rules are refreshed. Close releases it.
+func NewStore(live *livestore.Store, logger schemas.Logger) (*Store, error) {
 	if logger == nil {
 		return nil, fmt.Errorf("logger cannot be nil")
 	}
-
+	if live == nil {
+		return nil, fmt.Errorf("routing rule store: %w", livestore.ErrNoLiveStore)
+	}
 	env, err := createCELEnvironment()
 	if err != nil {
 		return nil, fmt.Errorf("failed to create CEL environment: %w", err)
 	}
-
-	store := &LocalStore{
-		celEnv:        env,
-		logger:        logger,
-		admissionOpen: true,
+	rs := &Store{
+		live:   live,
+		rules:  live.Collections.RoutingRules,
+		celEnv: env,
+		logger: logger,
+		gen:    newGenerationCore(env, logger),
 	}
+	if rs.scopes, err = live.NewTable[string, []*configstoreTables.TableRoutingRule](context.Background(), ruleScopesTable); err != nil {
+		return nil, err
+	}
+	if rs.programs, err = live.NewTable[string, *compiledRule](context.Background(), ruleProgramsTable, livestore.KeyedBy(livestore.KindRoutingRule), livestore.HoldsHandles()); err != nil {
+		_ = live.DropTable(context.Background(), rs.scopes.Name())
+		return nil, err
+	}
+	rs.cancel = rs.rules.Subscribe(rs.onChange)
+	scopes := map[string]struct{}{}
+	rs.rules.Range(func(r *registry.RoutingRule) bool {
+		scopes[registry.RoutingRuleScopes(r)[0]] = struct{}{}
+		rs.precompile(&r.TableRoutingRule)
+		return true
+	})
+	for key := range scopes {
+		rs.rebuildScope(key)
+	}
+	rs.syncGenerationFromLive()
+	return rs, nil
+}
 
-	if configStore != nil {
-		rules, err := configStore.GetRoutingRules(ctx)
+// LiveStore returns the live store the rules are served from, which holds the other routing
+// configuration too.
+func (rs *Store) LiveStore() *livestore.Store {
+	return rs.live
+}
+
+// Close stops following the live store and drops the store's tables.
+func (rs *Store) Close() {
+	if rs == nil {
+		return
+	}
+	rs.cancel()
+	_ = rs.live.DropTable(context.Background(), rs.scopes.Name())
+	_ = rs.live.DropTable(context.Background(), rs.programs.Name())
+}
+
+// onChange rebuilds the views of the scopes changed rules left or joined, and recompiles the
+// programs of rules that were created or changed. A removed rule's program goes with it.
+func (rs *Store) onChange(_ context.Context, changes []livestore.Change[registry.RoutingRule]) {
+	scopes := map[string]struct{}{}
+	for _, c := range changes {
+		if c.Old != nil {
+			scopes[registry.RoutingRuleScopes(c.Old)[0]] = struct{}{}
+		}
+		if c.New == nil {
+			continue
+		}
+		scopes[registry.RoutingRuleScopes(c.New)[0]] = struct{}{}
+		rs.precompile(&c.New.TableRoutingRule)
+	}
+	for key := range scopes {
+		rs.rebuildScope(key)
+	}
+	rs.syncGenerationFromLive()
+}
+
+func (rs *Store) syncGenerationFromLive() {
+	var snapshot []*configstoreTables.TableRoutingRule
+	rs.rules.Range(func(r *registry.RoutingRule) bool {
+		owned, err := cloneRoutingRule(&r.TableRoutingRule)
 		if err != nil {
-			return nil, fmt.Errorf("failed to load routing rules: %w", err)
+			rs.logger.Warn("Failed to clone routing rule %s for generation snapshot: %v", r.Name, err)
+			return true
 		}
-		if err := store.load(rules); err != nil {
-			return nil, fmt.Errorf("failed to copy routing rules: %w", err)
+		snapshot = append(snapshot, owned)
+		return true
+	})
+	rs.gen.replaceUnmanagedFromLive(snapshot)
+}
+
+// rebuildScope stores the rules of the scope key names, sorted for evaluation, or drops the view
+// when the scope has none.
+func (rs *Store) rebuildScope(key string) {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	_, had := rs.scopes.Get(key)
+	recs := rs.rules.List(registry.RoutingRuleByScope, key)
+	if len(recs) == 0 {
+		if had {
+			rs.scopes.Delete(key)
+			rs.held.Add(-1)
 		}
-	} else {
-		store.current.Store(store.buildGeneration(nil, nil))
+		return
 	}
-
-	return store, nil
-}
-
-// load rebuilds the scope groups and pre-compiles every program. Called once at
-// construction; a live edit goes through UpsertRule/DeleteRule instead.
-func (rs *LocalStore) load(rules []configstoreTables.TableRoutingRule) error {
-	rs.writer.Lock()
-	defer rs.writer.Unlock()
-	ownedRules := make([]*configstoreTables.TableRoutingRule, 0, len(rules))
-	for index := range rules {
-		owned, err := cloneRoutingRule(&rules[index])
-		if err != nil {
-			return err
-		}
-		ownedRules = append(ownedRules, owned)
+	registry.SortRoutingRules(recs)
+	group := make([]*configstoreTables.TableRoutingRule, len(recs))
+	for i, r := range recs {
+		group[i] = &r.TableRoutingRule
 	}
-	rs.current.Store(rs.buildGeneration(ownedRules, rs.current.Load()))
-	return nil
-}
-
-// HasRules checks if there are any routing rules configured.
-// Quick check to determine if we need to run routing evaluation at all.
-func (rs *LocalStore) HasRules(ctx context.Context) bool {
-	if request, ok := ctx.(*schemas.BifrostContext); ok {
-		if generation := rs.pinnedGeneration(request); generation != nil {
-			return len(generation.allRules) > 0
-		}
+	rs.scopes.Put(key, group)
+	if !had {
+		rs.held.Add(1)
 	}
-	return len(rs.current.Load().allRules) > 0
 }
 
-// GetAllRules gets all routing rules from the in-memory cache.
-func (rs *LocalStore) GetAllRules(ctx context.Context) []*configstoreTables.TableRoutingRule {
-	rules := rs.current.Load().allRules
-	return append([]*configstoreTables.TableRoutingRule(nil), rules...)
+// precompile compiles rule's program ahead of the first request, logging a rule that does not
+// compile; that rule is skipped at evaluation, where the error is reported again.
+func (rs *Store) precompile(rule *configstoreTables.TableRoutingRule) {
+	if _, err := rs.compile(rule); err != nil {
+		rs.logger.Warn("Failed to pre-compile routing program for rule %s: %v", rule.Name, err)
+	}
 }
 
-// GetScopedRules retrieves routing rules by scope and scope ID from the in-memory cache.
-// Rules are already sorted by priority ASC (0 is highest priority).
-func (rs *LocalStore) GetScopedRules(ctx context.Context, scope string, scopeID string) []*configstoreTables.TableRoutingRule {
-	return rs.current.Load().GetScopedRules(ctx, scope, scopeID)
+// scopeKey is the key of one scope level, in the rule scope views and the model router routes alike.
+// Global keys ignore the scope ID.
+func scopeKey(scope, scopeID string) string {
+	return registry.RoutingRuleScopeKey(scope, scopeID)
 }
 
-// GetProgram returns the installed program when the expression matches. Direct
-// callers may also compile an uninstalled rule without changing live routing.
-func (rs *LocalStore) GetProgram(ctx context.Context, rule *configstoreTables.TableRoutingRule) (cel.Program, error) {
+// HasRules reports whether any rule is configured. It is the per-request gate: when it returns
+// false the request skips rule evaluation entirely.
+func (rs *Store) HasRules(ctx context.Context) bool {
+	return rs.gen.HasRules(ctx)
+}
+
+// GetAllRules returns every cached rule in evaluation order. Returned rules are read-only.
+func (rs *Store) GetAllRules(_ context.Context) []*configstoreTables.TableRoutingRule {
+	return rs.gen.GetAllRules()
+}
+
+// GetScopedRules returns the enabled rules of one scope level, in evaluation order. Global rules
+// are found whatever scope ID they were stored with. The rules are shared: callers must not change
+// them.
+func (rs *Store) GetScopedRules(ctx context.Context, scope string, scopeID string) []*configstoreTables.TableRoutingRule {
+	return rs.gen.GetScopedRules(ctx, scope, scopeID)
+}
+
+// GetProgram returns the compiled CEL program for rule.
+func (rs *Store) GetProgram(ctx context.Context, rule *configstoreTables.TableRoutingRule) (cel.Program, error) {
 	if rule == nil {
 		return nil, fmt.Errorf("routing rule cannot be nil")
 	}
-
-	if cached, ok := rs.current.Load().programs[rule.ID]; ok && cached.expression == rule.CelExpression {
+	if cached, ok := rs.gen.current.Load().lookupProgram(rule.ID); ok && cached.expression == rule.CelExpression {
 		return cached.program, cached.err
 	}
-
-	// Direct callers can compile rules not installed in the store. Keep their
-	// cache separate so an old rule ID cannot poison a live generation.
-	rs.writer.Lock()
-	defer rs.writer.Unlock()
-	if cached, ok := rs.adHoc.Load(rule.ID); ok {
-		program := cached.(compiledProgram)
-		if program.expression == rule.CelExpression {
-			return program.program, program.err
-		}
+	compiled, err := rs.compile(rule)
+	if err != nil {
+		return nil, err
 	}
-	compiled := rs.compileRule(rule)
-	rs.adHoc.Store(rule.ID, compiled)
-	return compiled.program, compiled.err
+	return compiled.program, nil
 }
 
-// Snapshot pins the current immutable generation for one evaluation.
-func (rs *LocalStore) Snapshot() ReadStore {
-	return rs.current.Load()
+func (rs *Store) getCompiledProgram(ctx context.Context, rule *configstoreTables.TableRoutingRule) (cel.Program, bool, error) {
+	if rule == nil {
+		return nil, false, fmt.Errorf("routing rule cannot be nil")
+	}
+	if cached, ok := rs.gen.current.Load().lookupProgram(rule.ID); ok && cached.expression == rule.CelExpression {
+		return cached.program, cached.referencesComplexity, cached.err
+	}
+	compiled, err := rs.compile(rule)
+	if err != nil {
+		return nil, false, err
+	}
+	return compiled.program, compiled.referencesComplexity, nil
 }
 
-func (rs *LocalStore) compileRule(rule *configstoreTables.TableRoutingRule) compiledProgram {
-	program, err := rs.compileProgram(rule.CelExpression)
-	return compiledProgram{expression: rule.CelExpression, program: program, err: err}
+func (rs *Store) Snapshot() ReadStore {
+	return rs.gen.Snapshot()
 }
 
-func (rs *LocalStore) compileProgram(expr string) (cel.Program, error) {
-	// Get CEL expression, default to "true" if empty
+func (rs *Store) SnapshotForRequest(ctx *schemas.BifrostContext) ReadStore {
+	return rs.gen.SnapshotForRequest(ctx)
+}
+
+func (rs *Store) Admit(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) bool {
+	return rs.gen.Admit(ctx, req)
+}
+
+func (rs *Store) CloseAdmission() bool {
+	return rs.gen.CloseAdmission()
+}
+
+func (rs *Store) OpenAdmission() {
+	rs.gen.OpenAdmission()
+}
+
+func (rs *Store) ManagePolicy() {
+	rs.gen.ManagePolicy()
+}
+
+func (rs *Store) CheckPolicyWritable() error {
+	return rs.gen.CheckPolicyWritable()
+}
+
+func (rs *Store) UpdateChainMaxDepth(depth int) error {
+	return rs.gen.UpdateChainMaxDepth(depth)
+}
+
+func (rs *Store) PreparePolicy(ctx context.Context, rules []*configstoreTables.TableRoutingRule, depth int) (*PreparedPolicy, error) {
+	return rs.gen.PreparePolicy(ctx, rules, depth)
+}
+
+func (rs *Store) InstallPreparedPolicy(ctx context.Context, prepared *PreparedPolicy) error {
+	return rs.gen.InstallPreparedPolicy(ctx, prepared)
+}
+
+// compile returns rule's compiled program, compiling and keeping it when there is none for the
+// rule's current expression. A compile error is returned and nothing is kept.
+func (rs *Store) compile(rule *configstoreTables.TableRoutingRule) (*compiledRule, error) {
+	if rule == nil {
+		return nil, fmt.Errorf("routing rule cannot be nil")
+	}
+	if cached, ok := rs.programs.Get(rule.ID); ok && cached.expr == rule.CelExpression {
+		return cached, nil
+	}
+
+	// An empty expression matches every request.
+	expr := rule.CelExpression
 	if expr == "" {
 		expr = "true"
 	}
@@ -223,170 +285,33 @@ func (rs *LocalStore) compileProgram(expr string) (cel.Program, error) {
 	// Normalize header and param keys to lowercase so CEL expressions match normalized map keys
 	expr = routing.NormalizeMapKeysInCEL(expr)
 
-	// Validate expression format
 	if err := routing.ValidateCELExpression(expr); err != nil {
 		return nil, fmt.Errorf("invalid CEL expression: %w", err)
 	}
 
-	// Compile using singleton environment
 	ast, issues := rs.celEnv.Compile(expr)
 	if issues != nil && issues.Err() != nil {
 		return nil, fmt.Errorf("CEL compile error: %s", issues.Err().Error())
 	}
 
-	// Create program. Partial evaluation is only needed for complexity rules,
-	// where routing treats unavailable complexity_tier as unknown instead of
-	// leaking an empty-string sentinel.
-	options := append([]cel.ProgramOption(nil), rs.programOptions...)
+	// Partial evaluation is only needed for complexity rules, where routing treats an unavailable
+	// complexity_tier as unknown instead of leaking an empty-string sentinel.
+	var program cel.Program
+	var err error
 	if celASTReferencesIdentifier(ast, "complexity_tier") {
-		options = append(options, cel.EvalOptions(cel.OptPartialEval))
+		program, err = rs.celEnv.Program(ast, cel.EvalOptions(cel.OptPartialEval))
+	} else {
+		program, err = rs.celEnv.Program(ast)
 	}
-	program, err := rs.celEnv.Program(ast, options...)
 	if err != nil {
 		return nil, fmt.Errorf("CEL program creation error: %w", err)
 	}
 
-	return program, nil
-}
-
-// UpsertRule updates a routing rule in the in-memory cache.
-func (rs *LocalStore) UpsertRule(ctx context.Context, rule *configstoreTables.TableRoutingRule) error {
-	if rule == nil {
-		return fmt.Errorf("routing rule cannot be nil")
+	compiled := &compiledRule{
+		expr:                 rule.CelExpression,
+		program:              program,
+		referencesComplexity: celExpressionReferencesIdentifier(rule.CelExpression, "complexity_tier"),
 	}
-	rs.writer.Lock()
-	defer rs.writer.Unlock()
-	if err := rs.policyWriteError(); err != nil {
-		return err
-	}
-	owned, err := cloneRoutingRule(rule)
-	if err != nil {
-		return err
-	}
-	current := rs.current.Load()
-	nextRules := make([]*configstoreTables.TableRoutingRule, 0, len(current.allRules)+1)
-	for _, existing := range current.allRules {
-		if existing.ID != rule.ID {
-			nextRules = append(nextRules, existing)
-		}
-	}
-	nextRules = append(nextRules, owned)
-	next := rs.buildGeneration(nextRules, current)
-	rs.adHoc.Delete(rule.ID)
-	rs.current.Store(next)
-	return nil
-}
-
-// DeleteRule removes a routing rule from the in-memory cache.
-func (rs *LocalStore) DeleteRule(ctx context.Context, id string) error {
-	rs.writer.Lock()
-	defer rs.writer.Unlock()
-	if err := rs.policyWriteError(); err != nil {
-		return err
-	}
-	current := rs.current.Load()
-	nextRules := make([]*configstoreTables.TableRoutingRule, 0, len(current.allRules))
-	for _, existing := range current.allRules {
-		if existing.ID != id {
-			nextRules = append(nextRules, existing)
-		}
-	}
-	rs.adHoc.Delete(id)
-	rs.current.Store(rs.buildGeneration(nextRules, current))
-	return nil
-}
-
-func (rs *LocalStore) buildGeneration(rules []*configstoreTables.TableRoutingRule, previous *ruleGeneration) *ruleGeneration {
-	generation := &ruleGeneration{
-		owner:         rs,
-		enabledScopes: make(map[string][]*configstoreTables.TableRoutingRule),
-		allRules:      rules,
-		programs:      make(map[string]compiledProgram, len(rules)),
-	}
-	if previous != nil {
-		generation.chainMaxDepth = previous.chainMaxDepth
-	}
-	sort.SliceStable(generation.allRules, func(i, j int) bool {
-		if generation.allRules[i].Priority != generation.allRules[j].Priority {
-			return generation.allRules[i].Priority < generation.allRules[j].Priority
-		}
-		return generation.allRules[i].CreatedAt.After(generation.allRules[j].CreatedAt)
-	})
-	for _, rule := range generation.allRules {
-		key := scopeKeyFromRule(rule)
-		if rule.EnabledValue() {
-			generation.enabledScopes[key] = append(generation.enabledScopes[key], rule)
-		}
-		if previous != nil {
-			if cached, ok := previous.programs[rule.ID]; ok && cached.expression == rule.CelExpression {
-				generation.programs[rule.ID] = cached
-				continue
-			}
-		}
-		generation.programs[rule.ID] = rs.compileRule(rule)
-		if generation.programs[rule.ID].err != nil {
-			rs.logger.Warn("Failed to pre-compile routing program for rule %s: %v", rule.Name, generation.programs[rule.ID].err)
-		}
-	}
-	return generation
-}
-
-func (generation *ruleGeneration) GetScopedRules(_ context.Context, scope string, scopeID string) []*configstoreTables.TableRoutingRule {
-	return generation.enabledScopes[scopeKey(scope, scopeID)]
-}
-
-func (generation *ruleGeneration) GetProgram(_ context.Context, rule *configstoreTables.TableRoutingRule) (cel.Program, error) {
-	if rule == nil {
-		return nil, fmt.Errorf("routing rule cannot be nil")
-	}
-	cached, ok := generation.programs[rule.ID]
-	if !ok {
-		return nil, fmt.Errorf("routing rule %q is not part of this generation", rule.ID)
-	}
-	return cached.program, cached.err
-}
-
-func cloneRoutingRule(rule *configstoreTables.TableRoutingRule) (*configstoreTables.TableRoutingRule, error) {
-	encoded, err := json.Marshal(rule)
-	if err != nil {
-		return nil, fmt.Errorf("failed to copy routing rule: %w", err)
-	}
-	var owned configstoreTables.TableRoutingRule
-	if err := json.Unmarshal(encoded, &owned); err != nil {
-		return nil, fmt.Errorf("failed to decode routing rule copy: %w", err)
-	}
-	// These persistence fields are omitted by the public JSON representation.
-	owned.Fallbacks = copyRoutingPointer(rule.Fallbacks)
-	owned.Query = copyRoutingPointer(rule.Query)
-	for index := range owned.Targets {
-		owned.Targets[index].RuleID = rule.Targets[index].RuleID
-		owned.Targets[index].Position = copyRoutingPointer(rule.Targets[index].Position)
-	}
-	return &owned, nil
-}
-
-func copyRoutingPointer[T any](source *T) *T {
-	if source == nil {
-		return nil
-	}
-	owned := *source
-	return &owned
-}
-
-// scopeKey builds the cache key for a scope level. Global rules always key to "global:"
-// regardless of the scope ID they were stored with.
-func scopeKey(scope string, scopeID string) string {
-	if scope == globalScope {
-		return globalScope + ":"
-	}
-	return scope + ":" + scopeID
-}
-
-// scopeKeyFromRule builds the cache key a rule belongs under.
-func scopeKeyFromRule(rule *configstoreTables.TableRoutingRule) string {
-	scopeID := ""
-	if rule.ScopeID != nil {
-		scopeID = *rule.ScopeID
-	}
-	return scopeKey(rule.Scope, scopeID)
+	rs.programs.Put(rule.ID, compiled)
+	return compiled, nil
 }

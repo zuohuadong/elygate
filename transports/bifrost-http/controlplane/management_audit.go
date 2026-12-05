@@ -79,6 +79,9 @@ func (s *Store) appendManagementAudit(ctx context.Context, actorID string, chang
 	correlation := auditCorrelationFromContext(ctx)
 	events := make([]AuditEvent, 0, len(changes))
 	for _, change := range changes {
+		if change.Discarded {
+			continue
+		}
 		resourceID := change.TargetID
 		eventActor := actorID
 		// Rejected credentials and setup credentials do not identify an administrator.
@@ -95,6 +98,9 @@ func (s *Store) appendManagementAudit(ctx context.Context, actorID string, chang
 			ResourceType: change.TargetType, ResourceID: resourceID, CreatedAt: now,
 			RequestID: correlation.requestID, TraceID: correlation.traceID,
 		})
+	}
+	if len(events) == 0 {
+		return nil
 	}
 	return s.db(ctx).Transaction(func(tx *gorm.DB) error {
 		return tx.CreateInBatches(&events, 100).Error

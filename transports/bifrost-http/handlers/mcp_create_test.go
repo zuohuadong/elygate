@@ -18,8 +18,13 @@ func newDisabledMCPTestHandler(t *testing.T) (*MCPHandler, *recordingMCPManager,
 	runtimeConfig := &lib.Config{
 		ConfigStore:  store,
 		ClientConfig: &configstore.ClientConfig{},
+		LiveStore:    liveStoreForTest(t),
 	}
-	return NewMCPHandler(manager, nil, nil, runtimeConfig, nil, nil), manager, store
+	return &MCPHandler{
+		manager:           manager,
+		governanceManager: pricingOverrideTestGovernanceManager{},
+		store:             runtimeConfig,
+	}, manager, store
 }
 
 func TestAddMCPClientPreservesDisabledStateWithoutConnecting(t *testing.T) {

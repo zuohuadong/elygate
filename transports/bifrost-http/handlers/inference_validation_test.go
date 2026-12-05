@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
 	"github.com/maximhq/bifrost/framework/modelcatalog/datasheet"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
@@ -23,11 +24,22 @@ func maxTokenValidationConfig(t *testing.T) *lib.Config {
 	if err := os.WriteFile(pricingPath, requirePricing, 0o600); err != nil {
 		t.Fatalf("write pricing fixture: %v", err)
 	}
-	datasheetStore := datasheet.New(nil, nil, datasheet.Config{URL: "file://" + pricingPath})
+	live, err := livestore.New()
+	if err != nil {
+		t.Fatalf("create live store: %v", err)
+	}
+	t.Cleanup(live.Close)
+	datasheetStore, err := datasheet.New(nil, live, nil, datasheet.Config{URL: "file://" + pricingPath})
+	if err != nil {
+		t.Fatalf("create datasheet store: %v", err)
+	}
 	if err := datasheetStore.LoadFromURLIntoMemory(t.Context()); err != nil {
 		t.Fatalf("load pricing fixture: %v", err)
 	}
-	catalog := modelcatalog.NewTestCatalogWithDatasheet(datasheetStore)
+	catalog, err := modelcatalog.NewTestCatalogWithDatasheet(datasheetStore)
+	if err != nil {
+		t.Fatalf("create model catalog: %v", err)
+	}
 	catalog.SetKeyConfigForProvider(schemas.OpenAI, []schemas.Key{{
 		ID:     "openai-test-key",
 		Models: schemas.WhiteList{"*"},

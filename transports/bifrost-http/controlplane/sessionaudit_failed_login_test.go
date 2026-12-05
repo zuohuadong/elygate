@@ -46,7 +46,9 @@ func TestDashboardFailedLoginAuditRegisteredRoutes(t *testing.T) {
 	audit := NewHandler(store, nil)
 	r := router.New()
 	audit.RegisterRoutes(r, auth.APIMiddleware())
-	handlers.NewSessionHandler(store.ConfigStoreWithSessionAudit(), nil).RegisterRoutes(r,
+	sessionHandler, err := handlers.NewSessionHandler(store.ConfigStoreWithSessionAudit(), nil)
+	require.NoError(t, err)
+	sessionHandler.RegisterRoutes(r,
 		auth.APIMiddleware(), audit.ManagementAuditMiddleware(testLogger))
 
 	// Cases: repeated rejection, valid Basic/cookie headers, API-key bypass, corrupt hash.
@@ -107,7 +109,7 @@ func TestDashboardFailedLoginAuditRegisteredRoutes(t *testing.T) {
 		request.Request.SetRequestURI("/api/control-plane/audit-events?limit=100")
 		request.Request.Header.SetMethod("GET")
 		if authorized {
-			request.Request.Header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte("failed-login-admin-secret:failed-login-password-secret")))
+			request.Request.Header.Set("Authorization", "Bearer "+base64.StdEncoding.EncodeToString([]byte("failed-login-admin-secret:failed-login-password-secret")))
 		}
 		r.Handler(request)
 		if !authorized {
@@ -139,7 +141,9 @@ func TestDashboardLoginRateLimitAuditRoutes(t *testing.T) {
 	require.NoError(t, err)
 	audit := NewHandler(store, nil)
 	r := router.New()
-	handlers.NewSessionHandler(store.ConfigStoreWithSessionAudit(), nil).RegisterRoutes(r,
+	sessionHandler, err := handlers.NewSessionHandler(store.ConfigStoreWithSessionAudit(), nil)
+	require.NoError(t, err)
+	sessionHandler.RegisterRoutes(r,
 		auth.APIMiddleware(), audit.ManagementAuditMiddleware(testLogger))
 	login := func(source byte, body string) *fasthttp.RequestCtx {
 		request := &fasthttp.RequestCtx{}
@@ -210,7 +214,9 @@ func TestDashboardFailedLoginAuditFailurePreservesUnauthorized(t *testing.T) {
 	t.Cleanup(func() { cs.DB().Callback().Create().Remove("test:failed-login-audit") })
 	audit := NewHandler(store, nil)
 	r := router.New()
-	handlers.NewSessionHandler(store.ConfigStoreWithSessionAudit(), nil).RegisterRoutes(r,
+	sessionHandler, err := handlers.NewSessionHandler(store.ConfigStoreWithSessionAudit(), nil)
+	require.NoError(t, err)
+	sessionHandler.RegisterRoutes(r,
 		auth.APIMiddleware(), audit.ManagementAuditMiddleware(testLogger))
 	for index, body := range []string{`{"username":"unknown"}`, `{"username":"admin","password":"secret-password"}`, `{"username":"admin"}`} {
 		message := "Invalid username or password"

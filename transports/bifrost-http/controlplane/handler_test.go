@@ -14,6 +14,7 @@ import (
 	"github.com/fasthttp/router"
 	"github.com/maximhq/bifrost/core/schemas"
 	configtables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/plugins/logging"
 	"github.com/stretchr/testify/require"
@@ -100,7 +101,7 @@ type recordingVirtualKeyLifecycle struct {
 	removeErr error
 }
 
-func (r *recordingVirtualKeyLifecycle) ReloadVirtualKey(_ context.Context, id string) (*configtables.TableVirtualKey, error) {
+func (r *recordingVirtualKeyLifecycle) ReloadVirtualKey(_ context.Context, id string, _ ...livestore.RefreshOption) (*configtables.TableVirtualKey, error) {
 	r.reloaded = append(r.reloaded, id)
 	return nil, r.reloadErr
 }

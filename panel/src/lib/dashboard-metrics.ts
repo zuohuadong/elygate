@@ -31,3 +31,13 @@ export function providerMetric(bucket: MetricBucket, provider: string, field?: s
 export function sumProviderMetric(buckets: MetricBucket[], provider: string, field?: string): number {
 	return buckets.reduce((sum, bucket) => sum + providerMetric(bucket, provider, field), 0);
 }
+
+const CSV_FORMULA_PREFIX = /^[=+\-@\t\r]/;
+
+export function sanitizeCsvCell(value: unknown): string {
+	const raw = String(value ?? '');
+	const normalized = CSV_FORMULA_PREFIX.test(raw) || CSV_FORMULA_PREFIX.test(raw.trimStart())
+		? `'${raw}`
+		: raw;
+	return `"${normalized.replace(/"/g, '""')}"`;
+}

@@ -3,6 +3,7 @@
 	import { onMount } from 'svelte';
 	import { useTranslation } from '@svadmin/core/i18n';
 	import { displayError, parseJsonObject, prettyJson, csv } from '../lib/forms';
+	import { confirmAction } from '../lib/confirm.svelte';
 	import { encodePathSegment, getListPayload, requestJson, type JsonRecord } from '../lib/api';
 	import { shouldApplyProviderKeyLoad, type ProviderKeyLoadSnapshot } from '../lib/provider-keys';
 	import {
@@ -267,7 +268,7 @@
 
 	async function removeProvider(provider: JsonRecord): Promise<void> {
 		const name = stringValue(provider, 'name');
-		if (hasActiveMutation() || !name || !window.confirm(i18n.t('elygate.confirmDelete'))) return;
+		if (hasActiveMutation() || !name || !(await confirmAction({ message: i18n.t('elygate.confirmDelete'), variant: 'danger' }))) return;
 		deletingProviderName = name;
 		error = '';
 		try {
@@ -364,7 +365,7 @@
 
 	async function removeKey(key: JsonRecord): Promise<void> {
 		const id = stringValue(key, 'id');
-		if (hasActiveMutation() || !selectedProvider || !id || !window.confirm(i18n.t('elygate.confirmDelete'))) return;
+		if (hasActiveMutation() || !selectedProvider || !id || !(await confirmAction({ message: i18n.t('elygate.confirmDelete'), variant: 'danger' }))) return;
 		const providerContext = selectedProvider;
 		deletingKeyId = id;
 		error = '';

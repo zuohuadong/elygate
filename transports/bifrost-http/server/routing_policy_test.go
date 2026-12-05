@@ -94,7 +94,7 @@ func TestRoutingPolicyClientConfigReloadWithoutRoutingPlugin(t *testing.T) {
 	require.Equal(t, 2, server.Config.ClientConfig.RoutingChainMaxDepth)
 }
 
-type routingPolicyCustomStore struct{ rules.Store }
+type routingPolicyCustomStore struct{ rules.RuleStore }
 
 func TestRoutingPolicyCustomStoreReloadUsesEffectiveDefault(t *testing.T) {
 	server, store, _ := newRoutingPolicyReloadServer(t)

@@ -4,6 +4,7 @@
 	import { Plus, RefreshCw, Pencil, Trash2, FlaskConical, FileInput, X } from '@lucide/svelte';
 	import { useTranslation } from '@svadmin/core/i18n';
 	import { displayError } from '../lib/forms';
+	import { confirmAction } from '../lib/confirm.svelte';
 	import { encodePathSegment, getListPayload, getTotal, isJsonRecord, requestJson, type JsonRecord } from '../lib/api';
 	import { formatPagination } from '../lib/display-format';
 	import RelayOpenApiImport from '../lib/RelayOpenApiImport.svelte';
@@ -197,7 +198,7 @@
 	async function remove(record: JsonRecord): Promise<void> {
 		if (isSaving) return;
 		const name = value(record, 'name');
-		if (!name || !window.confirm(text(`确认删除 Relay 端点“${name}”？关联的 Virtual Key 授权也会被移除。`, `Delete relay endpoint “${name}”? Related Virtual Key grants will also be removed.`))) return;
+		if (!name || !(await confirmAction({ message: text(`确认删除 Relay 端点“${name}”？关联的 Virtual Key 授权也会被移除。`, `Delete relay endpoint “${name}”? Related Virtual Key grants will also be removed.`), variant: 'danger' }))) return;
 		isSaving = true;
 		try {
 			await requestJson(`/api/relays/${encodePathSegment(name)}`, { method: 'DELETE' });

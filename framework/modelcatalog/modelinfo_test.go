@@ -11,12 +11,13 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/modelcatalog/datasheet"
-	"github.com/maximhq/bifrost/framework/modelcatalog/keyconfig"
-	"github.com/maximhq/bifrost/framework/modelcatalog/live"
 )
 
 func TestModelGovernanceBlockReasonRecognizesOnlyExplicitExecutionRevocations(t *testing.T) {
-	ds := datasheet.NewTestStore(nil)
+	ds, err := datasheet.NewTestStore(nil)
+	if err != nil {
+		t.Fatalf("NewTestStore: %v", err)
+	}
 	ds.SetPricingRowsForTest([]configstoreTables.TableModelPricing{
 		{
 			Model:                "blocked-model",
@@ -31,7 +32,10 @@ func TestModelGovernanceBlockReasonRecognizesOnlyExplicitExecutionRevocations(t 
 			AdditionalAttributes: map[string]string{"health": "degraded"},
 		},
 	})
-	mc := NewTestCatalogWithDatasheet(ds)
+	mc, err := NewTestCatalogWithDatasheet(ds)
+	if err != nil {
+		t.Fatalf("NewTestCatalogWithDatasheet: %v", err)
+	}
 
 	if got := mc.ModelGovernanceBlockReason(schemas.OpenAI, "blocked-model"); got != "blocked" {
 		t.Fatalf("blocked model reason = %q, want blocked", got)
@@ -86,7 +90,7 @@ func modelInfoCatalog(t testing.TB) *ModelCatalog {
 
 	// Pricing resolution logs at debug level, so the store needs a real (no-op)
 	// logger once a test prices a response rather than only reading metadata.
-	ds := datasheet.New(nil, bifrost.NewNoOpLogger(), datasheet.Config{
+	ds := datasheetForTest(t, nil, bifrost.NewNoOpLogger(), datasheet.Config{
 		URL:                "file://" + pricingPath,
 		ModelParametersURL: "file://" + paramsPath,
 	})
@@ -96,13 +100,14 @@ func modelInfoCatalog(t testing.TB) *ModelCatalog {
 	if err := ds.LoadModelParamsFromURLIntoMemory(t.Context()); err != nil {
 		t.Fatalf("load model-parameters testdata: %v", err)
 	}
+	liveModels, keyconf := stateStoresForTest(t)
 	mc := &ModelCatalog{
 		datasheet: ds,
-		live:      live.New(nil),
-		keyconf:   keyconfig.New(nil),
+		live:      liveModels,
+		keyconf:   keyconf,
 		done:      make(chan struct{}),
 	}
-	mc.initCaches()
+	withTestCaches(t, mc)
 	return mc
 }
 

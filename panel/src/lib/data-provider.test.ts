@@ -17,6 +17,8 @@ import {
 	unsupportedProviderConfigFields,
 	virtualKeyAdvancedProviderFields,
 	virtualKeyProviderConfigsForPayload,
+	virtualKeyOwnerForForm,
+	virtualKeyOwnerForPayload,
 } from './resource-forms';
 
 const originalFetch = globalThis.fetch;
@@ -28,6 +30,38 @@ function respond(payload: unknown): Promise<Response> {
 afterEach(() => { globalThis.fetch = originalFetch; });
 
 describe('Bifrost DataProvider', () => {
+	test('keeps each unchanged virtual-key owner out of update payloads', async () => {
+		for (const type of ['team_id', 'customer_id', 'business_unit_id'] as const) {
+			const original = { id: 'vk-1', [type]: 'owner-1' };
+			const owner = virtualKeyOwnerForForm(original);
+			expect(owner).toEqual({ type, id: 'owner-1' });
+			let submitted = '';
+			globalThis.fetch = ((_input, init) => { submitted = String(init?.body); return respond({ virtual_key: original }); }) as typeof fetch;
+			await bifrostDataProvider.update({
+				resource: 'virtual-keys', id: 'vk-1',
+				variables: { name: 'renamed', ...virtualKeyOwnerForPayload(owner, original) },
+			});
+			expect(JSON.parse(submitted)).toEqual({ name: 'renamed' });
+		}
+	});
+
+	test('switches between exclusive owner types and clears ownership explicitly', () => {
+		for (const type of ['team_id', 'customer_id', 'business_unit_id'] as const) {
+			for (const previousType of ['team_id', 'customer_id', 'business_unit_id'] as const) {
+				expect(virtualKeyOwnerForPayload({ type, id: ' next ' }, { [previousType]: 'old' }))
+					.toEqual({ [type]: 'next' });
+			}
+			expect(virtualKeyOwnerForPayload({ type: '', id: '' }, { [type]: 'old' }))
+				.toEqual({ team_id: null, customer_id: null, business_unit_id: null });
+			expect(virtualKeyOwnerForPayload({ type, id: 'new' }, null)).toEqual({ [type]: 'new' });
+			expect(() => virtualKeyOwnerForPayload({ type, id: ' ' }, null)).toThrow('Owner ID is required');
+		}
+		expect(virtualKeyOwnerForPayload({ type: '', id: '' }, null)).toEqual({});
+		expect(virtualKeyOwnerForForm({ team_id: ' ', customer_id: null })).toEqual({ type: '', id: '' });
+		expect(() => virtualKeyOwnerForForm({ team_id: 'team', customer_id: 'customer' })).toThrow('at most one owner');
+		expect(() => virtualKeyOwnerForForm({ business_unit_id: 123 })).toThrow('Invalid business_unit_id');
+	});
+
 	test('maps virtual-key pagination and total', async () => {
 		let requested = '';
 		globalThis.fetch = ((input) => { requested = String(input); return respond({ virtual_keys: [{ id: 'vk-1' }], total_count: 7 }); }) as typeof fetch;

@@ -9,6 +9,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/plugins/routing"
 	"github.com/maximhq/bifrost/plugins/routing/rules"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/controlplane"
@@ -98,11 +99,11 @@ func TestRoutingAdmissionConfiguredBeforeReleaseManagement(t *testing.T) {
 func TestRoutingAdmissionFollowsUnmanagedPluginLifecycle(t *testing.T) {
 	server, previous := routingAdmissionFixture(t)
 	require.NoError(t, server.configureRoutingAdmission())
-	replacement, err := routing.Init(t.Context(), nil, rules.NewMockLogger(), nil, routing.NewMockGovernance())
+	replacement, err := routing.Init(t.Context(), nil, rules.NewMockLogger(), nil, liveStoreForTest(t), routing.NewMockGovernance())
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, replacement.Cleanup()) })
 	require.NoError(t, server.SyncLoadedPlugin(t.Context(), routing.PluginName, replacement, nil, nil))
-	current := replacement.GetRuleStore().(*rules.LocalStore)
+	current := replacement.GetRuleStore().(*rules.Store)
 	previous.CloseAdmission()
 	require.Nil(t, activationAdmission(server, t), "the retired store cannot gate new requests")
 	current.CloseAdmission()
@@ -125,13 +126,14 @@ func TestRoutingAdmissionCustomStoreKeepsUpstreamContract(t *testing.T) {
 	require.Nil(t, activationAdmission(server, t), "a custom store without admission keeps upstream semantics")
 }
 
-func routingAdmissionFixture(t testing.TB) (*BifrostHTTPServer, *rules.LocalStore) {
+func routingAdmissionFixture(t testing.TB) (*BifrostHTTPServer, *rules.Store) {
 	t.Helper()
 	logger = noopTestLogger{}
-	plugin, err := routing.Init(t.Context(), nil, rules.NewMockLogger(), nil, routing.NewMockGovernance())
+	live := liveStoreForTest(t)
+	plugin, err := routing.Init(t.Context(), nil, rules.NewMockLogger(), nil, live, routing.NewMockGovernance())
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
-	config := &lib.Config{ClientConfig: &configstore.ClientConfig{}}
+	config := &lib.Config{ClientConfig: &configstore.ClientConfig{}, LiveStore: live}
 	plugins := []schemas.BasePlugin{plugin}
 	config.BasePlugins.Store(&plugins)
 	client, err := bifrost.Init(t.Context(), schemas.BifrostConfig{
@@ -141,7 +143,7 @@ func routingAdmissionFixture(t testing.TB) (*BifrostHTTPServer, *rules.LocalStor
 	t.Cleanup(client.Shutdown)
 	serverContext := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	t.Cleanup(serverContext.Cancel)
-	return &BifrostHTTPServer{Ctx: serverContext, Config: config, Client: client}, plugin.GetRuleStore().(*rules.LocalStore)
+	return &BifrostHTTPServer{Ctx: serverContext, Config: config, Client: client}, plugin.GetRuleStore().(*rules.Store)
 }
 
 func BenchmarkRoutingAdmissionBootstrap(b *testing.B) {
@@ -175,7 +177,7 @@ func TestRoutingReleaseActivationConflictLeavesCommittedPolicy(t *testing.T) {
 	plugin, err := server.getRoutingPlugin()
 	require.NoError(t, err)
 	local := plugin.GetRuleStore().(*rules.LocalStore)
-	plugins := []schemas.BasePlugin{replaceRoutingStore(t, plugin, conflictRoutingStore{LocalStore: local})}
+	plugins := []schemas.BasePlugin{replaceRoutingStore(t, plugin, &conflictRoutingStore{LocalStore: local})}
 	server.Config.BasePlugins.Store(&plugins)
 	before := local.Snapshot()
 
@@ -280,8 +282,12 @@ func pendingRoutingActivation(t *testing.T, rulesJSON string) (*BifrostHTTPServe
 	}))
 	local, err := rules.NewLocalStore(ctx, rules.NewMockLogger(), cs)
 	require.NoError(t, err)
+	live, err := livestore.New()
+	require.NoError(t, err)
+	t.Cleanup(live.Close)
 	config := &lib.Config{
 		ConfigStore:  cs,
+		LiveStore:    live,
 		ClientConfig: &configstore.ClientConfig{RoutingChainMaxDepth: 7},
 	}
 	plugin, err := routing.InitFromStore(ctx, &routing.Config{ChainMaxDepth: &config.ClientConfig.RoutingChainMaxDepth}, rules.NewMockLogger(), cs, local, routing.NewMockGovernance())
@@ -317,7 +323,7 @@ func restartRoutingPlugin(t *testing.T, cs configstore.ConfigStore) *routing.Rou
 	return plugin
 }
 
-func replaceRoutingStore(t *testing.T, current *routing.RoutingPlugin, store rules.Store) *routing.RoutingPlugin {
+func replaceRoutingStore(t *testing.T, current *routing.RoutingPlugin, store rules.RuleStore) *routing.RoutingPlugin {
 	t.Helper()
 	replacement, err := routing.InitFromStore(t.Context(), &routing.Config{ChainMaxDepth: new(7)}, rules.NewMockLogger(), nil, store, routing.NewMockGovernance())
 	require.NoError(t, err)

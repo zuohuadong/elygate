@@ -3,6 +3,7 @@
 	import { useTranslation } from '@svadmin/core/i18n';
 	import { getAppName } from '../lib/branding';
 	import { displayError } from '../lib/forms';
+	import { confirmAction } from '../lib/confirm.svelte';
 	import { getListPayload, requestJson, type JsonRecord } from '../lib/api';
 	import { withBasePath } from '../lib/base-path';
 
@@ -185,7 +186,7 @@
 	}
 
 	async function resetPassword(employee: JsonRecord): Promise<void> {
-		if (!window.confirm(text('重置后现有员工会话会立即失效。确认继续？', 'Existing employee sessions will be revoked. Continue?'))) return;
+		if (!(await confirmAction({ message: text('重置后现有员工会话会立即失效。确认继续？', 'Existing employee sessions will be revoked. Continue?'), variant: 'warning' }))) return;
 		const id = stringValue(employee, 'id');
 		if (isResetting(id)) return;
 		resetIds = [...resetIds, id];

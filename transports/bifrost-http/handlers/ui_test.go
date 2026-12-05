@@ -34,6 +34,16 @@ func uiTestFS() fstest.MapFS {
 	}
 }
 
+// newUIHandler builds the UI handler over the test files, failing tb on an error.
+func newUIHandler(tb testing.TB, shellRewriter ShellRewriter, basePath string) *UIHandler {
+	tb.Helper()
+	h, err := NewUIHandler(uiTestFS(), shellRewriter, basePath)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	return h
+}
+
 // serveUITest sends a GET for path through the handler's dashboard route and
 // returns the request context holding the response.
 func serveUITest(h *UIHandler, path string) *fasthttp.RequestCtx {
@@ -46,7 +56,7 @@ func serveUITest(h *UIHandler, path string) *fasthttp.RequestCtx {
 // TestUIHandler_NoBasePathServesShellUnchanged pins the default: the shell is
 // served byte-for-byte as embedded and no rewritten copies are kept.
 func TestUIHandler_NoBasePathServesShellUnchanged(t *testing.T) {
-	h := NewUIHandler(uiTestFS(), nil, "")
+	h := newUIHandler(t, nil, "")
 	assert.Nil(t, h.basePathShells)
 	for _, path := range []string{"/", "/workspace/logs"} {
 		ctx := serveUITest(h, path)
@@ -58,7 +68,7 @@ func TestUIHandler_NoBasePathServesShellUnchanged(t *testing.T) {
 // prefix (quoted and unquoted), external and protocol-relative URLs do not, and
 // the runtime global is set at the top of <head>, for the root and SPA routes.
 func TestUIHandler_BasePathRewritesShell(t *testing.T) {
-	h := NewUIHandler(uiTestFS(), nil, "/tools/llm-gw")
+	h := newUIHandler(t, nil, "/tools/llm-gw")
 	for _, path := range []string{"/", "/workspace/logs", "/login"} {
 		body := string(serveUITest(h, path).Response.Body())
 		assert.Contains(t, body, `<head><script>window.__BIFROST_BASE_PATH__="/tools/llm-gw"</script>`, path)
@@ -83,7 +93,7 @@ func TestUIHandler_BasePathRewritesShell(t *testing.T) {
 func TestUIHandler_NonCanonicalBasePathNotSpliced(t *testing.T) {
 	SetLogger(&mockLogger{})
 	for _, basePath := range []string{`/x"><script>alert(1)</script>`, `/x";alert(1);//`, "/bifrost/", "bifrost", "/a/../b"} {
-		h := NewUIHandler(uiTestFS(), nil, basePath)
+		h := newUIHandler(t, nil, basePath)
 		assert.Nil(t, h.basePathShells, basePath)
 		assert.Equal(t, uiTestShell, string(serveUITest(h, "/").Response.Body()), basePath)
 	}
@@ -97,7 +107,7 @@ func TestUIHandler_BasePathShellRewriterSeesPrefixedShell(t *testing.T) {
 		seen = string(data)
 		return []byte(strings.ToUpper(string(data)))
 	}
-	h := NewUIHandler(uiTestFS(), rewriter, "/bifrost")
+	h := newUIHandler(t, rewriter, "/bifrost")
 	body := string(serveUITest(h, "/").Response.Body())
 	assert.Contains(t, seen, `window.__BIFROST_BASE_PATH__="/bifrost"`)
 	assert.Contains(t, body, `WINDOW.__BIFROST_BASE_PATH__="/BIFROST"`)
@@ -113,7 +123,7 @@ func TestUIHandler_BasePathShellRewriterCannotMutateCache(t *testing.T) {
 		copy(data, "MUTATED")
 		return data
 	}
-	h := NewUIHandler(uiTestFS(), rewriter, "/bifrost")
+	h := newUIHandler(t, rewriter, "/bifrost")
 	serveUITest(h, "/")
 	serveUITest(h, "/workspace/logs")
 	if assert.Len(t, seen, 2) {
@@ -160,10 +170,10 @@ func BenchmarkUIHandler_ServeShell(b *testing.B) {
 		h    *UIHandler
 		path string
 	}{
-		{"root", NewUIHandler(uiTestFS(), nil, ""), "/workspace/logs"},
-		{"prefixed", NewUIHandler(uiTestFS(), nil, "/bifrost"), "/workspace/logs"},
-		{"prefixed_rewriter", NewUIHandler(uiTestFS(), identity, "/bifrost"), "/workspace/logs"},
-		{"asset", NewUIHandler(uiTestFS(), nil, "/bifrost"), "/assets/index-abc.js"},
+		{"root", newUIHandler(b, nil, ""), "/workspace/logs"},
+		{"prefixed", newUIHandler(b, nil, "/bifrost"), "/workspace/logs"},
+		{"prefixed_rewriter", newUIHandler(b, identity, "/bifrost"), "/workspace/logs"},
+		{"asset", newUIHandler(b, nil, "/bifrost"), "/assets/index-abc.js"},
 	}
 	for _, c := range cases {
 		b.Run(c.name, func(b *testing.B) {
@@ -179,7 +189,7 @@ func BenchmarkUIHandler_ServeShell(b *testing.B) {
 }
 
 func TestServeDashboardAPIPathsReturnJSONNotFound(t *testing.T) {
-	h := NewUIHandler(uiTestFS(), nil, "")
+	h := newUIHandler(t, nil, "")
 
 	for _, path := range []string{"/api", "/api/logs", "/api/logs/stats", "/api/mcp-logs/anything"} {
 		ctx := serveUITest(h, path)
@@ -191,7 +201,7 @@ func TestServeDashboardAPIPathsReturnJSONNotFound(t *testing.T) {
 }
 
 func TestServeDashboardKeepsNonAPIPathsOnTheSPAPath(t *testing.T) {
-	h := NewUIHandler(uiTestFS(), nil, "")
+	h := newUIHandler(t, nil, "")
 
 	for _, path := range []string{"/apiary", "/dashboard/api-keys"} {
 		body := string(serveUITest(h, path).Response.Body())
@@ -204,7 +214,7 @@ func TestServeDashboardKeepsNonAPIPathsOnTheSPAPath(t *testing.T) {
 // ui/index.html) matches to tell a rollout apart from a proxy or extension blocking
 // the file. Changing this text makes every upgrade show the "couldn't load" message.
 func TestServeDashboardMissingAssetBody(t *testing.T) {
-	h := NewUIHandler(uiTestFS(), nil, "")
+	h := newUIHandler(t, nil, "")
 
 	for _, path := range []string{"/assets/trending-up-CnicU8gss.js", "/assets/logs-A1.css"} {
 		ctx := serveUITest(h, path)
@@ -221,7 +231,9 @@ func TestUIHandlerDoesNotServeSPAForUnknownAPIPaths(t *testing.T) {
 	t.Parallel()
 
 	r := router.New()
-	NewUIHandler(readFileFS{FS: testUIContent()}, nil, "").RegisterRoutes(r)
+	uiHandler, err := NewUIHandler(readFileFS{FS: testUIContent()}, nil, "")
+	require.NoError(t, err)
+	uiHandler.RegisterRoutes(r)
 
 	for _, requestPath := range []string{"/api", "/api/not-a-real-endpoint"} {
 		t.Run(requestPath, func(t *testing.T) {
@@ -249,7 +261,9 @@ func TestUIHandlerDoesNotServeSPAForUnknownOpenAIAPIPaths(t *testing.T) {
 	t.Parallel()
 
 	r := router.New()
-	NewUIHandler(readFileFS{FS: testUIContent()}, nil, "").RegisterRoutes(r)
+	uiHandler, err := NewUIHandler(readFileFS{FS: testUIContent()}, nil, "")
+	require.NoError(t, err)
+	uiHandler.RegisterRoutes(r)
 
 	for _, requestPath := range []string{"/v1", "/v1/not-a-real-endpoint"} {
 		t.Run(requestPath, func(t *testing.T) {
@@ -278,7 +292,9 @@ func TestUIHandlerKeepsRegisteredAPIRoutesAheadOfTheWildcard(t *testing.T) {
 
 	r := router.New()
 	r.GET("/api/version", func(ctx *fasthttp.RequestCtx) { ctx.SetStatusCode(fasthttp.StatusNoContent) })
-	NewUIHandler(readFileFS{FS: testUIContent()}, nil, "").RegisterRoutes(r)
+	uiHandler, err := NewUIHandler(readFileFS{FS: testUIContent()}, nil, "")
+	require.NoError(t, err)
+	uiHandler.RegisterRoutes(r)
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.SetMethod(fasthttp.MethodGet)
 	ctx.Request.SetRequestURI("/api/version")
@@ -291,7 +307,9 @@ func TestUIHandlerKeepsSPAFallbackForApplicationRoutes(t *testing.T) {
 	t.Parallel()
 
 	r := router.New()
-	NewUIHandler(readFileFS{FS: testUIContent()}, nil, "").RegisterRoutes(r)
+	uiHandler, err := NewUIHandler(readFileFS{FS: testUIContent()}, nil, "")
+	require.NoError(t, err)
+	uiHandler.RegisterRoutes(r)
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.SetMethod(fasthttp.MethodGet)
@@ -308,7 +326,9 @@ func TestUIHandlerServesByteRangesForBundledMedia(t *testing.T) {
 	r := router.New()
 	content := testUIContent()
 	content["ui/assets/docs/demo.mp4"] = &fstest.MapFile{Data: []byte("0123456789")}
-	NewUIHandler(readFileFS{FS: content}, nil, "").RegisterRoutes(r)
+	uiHandler, err := NewUIHandler(readFileFS{FS: content}, nil, "")
+	require.NoError(t, err)
+	uiHandler.RegisterRoutes(r)
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.SetMethod(fasthttp.MethodGet)
@@ -328,7 +348,9 @@ func TestUIHandlerRejectsUnsatisfiableByteRanges(t *testing.T) {
 	r := router.New()
 	content := testUIContent()
 	content["ui/assets/docs/demo.mp4"] = &fstest.MapFile{Data: []byte("0123456789")}
-	NewUIHandler(readFileFS{FS: content}, nil, "").RegisterRoutes(r)
+	uiHandler, err := NewUIHandler(readFileFS{FS: content}, nil, "")
+	require.NoError(t, err)
+	uiHandler.RegisterRoutes(r)
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.SetMethod(fasthttp.MethodGet)
@@ -345,7 +367,9 @@ func TestUIHandlerServesSuffixByteRangesForVideoMetadata(t *testing.T) {
 	r := router.New()
 	content := testUIContent()
 	content["ui/assets/docs/demo.mp4"] = &fstest.MapFile{Data: []byte("0123456789")}
-	NewUIHandler(readFileFS{FS: content}, nil, "").RegisterRoutes(r)
+	uiHandler, err := NewUIHandler(readFileFS{FS: content}, nil, "")
+	require.NoError(t, err)
+	uiHandler.RegisterRoutes(r)
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.SetMethod(fasthttp.MethodGet)
@@ -363,7 +387,9 @@ func TestUIHandlerServesOpenEndedByteRangesForVideoSeeking(t *testing.T) {
 	r := router.New()
 	content := testUIContent()
 	content["ui/assets/docs/demo.mp4"] = &fstest.MapFile{Data: []byte("0123456789")}
-	NewUIHandler(readFileFS{FS: content}, nil, "").RegisterRoutes(r)
+	uiHandler, err := NewUIHandler(readFileFS{FS: content}, nil, "")
+	require.NoError(t, err)
+	uiHandler.RegisterRoutes(r)
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.SetMethod(fasthttp.MethodGet)

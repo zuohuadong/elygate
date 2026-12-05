@@ -73,6 +73,9 @@ func TestIsPublicIP(t *testing.T) {
 		// starts with 2001: must stay reachable.
 		{"global unicast 2001:4860 (Google) stays public", "2001:4860:4860::8888", true},
 		{"global unicast 2001:1:: stays public", "2001:1::1", true},
+
+		// RFC 2544 benchmarking / TUN Fake-IP space (198.18.0.0/15).
+		{"benchmarking 198.18.0.143", "198.18.0.143", false},
 	}
 
 	for _, tt := range tests {

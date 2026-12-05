@@ -3,6 +3,7 @@
 	import { Download, FilePlus2, Import, Play, RefreshCw, Save, Square, Trash2 } from '@lucide/svelte';
 	import { useTranslation } from '@svadmin/core/i18n';
 	import { displayError } from './forms';
+	import { confirmAction } from './confirm.svelte';
 	import { ApiError, requestJson } from './api';
 	import {
 		buildSimulationPayload, emptySimulationDraft, importSimulationRules, parseSimulationResponse,
@@ -123,9 +124,9 @@
 		lastPayload = null;
 	}
 
-	function loadVersionCandidate(version: RoutingPolicyVersion): boolean {
+	async function loadVersionCandidate(version: RoutingPolicyVersion): Promise<boolean> {
 		if (!active || operation !== null || recoveryEpoch !== routingDraftRecovery.epoch) return false;
-		if ((draftDirty || uncertainMutation) && !window.confirm(text('当前编辑内容将被版本副本替换，继续？', 'Replace the current local edits with a copy of this version?'))) return false;
+		if ((draftDirty || uncertainMutation) && !(await confirmAction({ message: text('当前编辑内容将被版本副本替换，继续？', 'Replace the current local edits with a copy of this version?'), variant: 'warning' }))) return false;
 		applyLoadedDraft(null);
 		draftName = version.name;
 		draft.rules = JSON.stringify(version.rules, null, 2);
@@ -145,7 +146,7 @@
 	async function selectDraft(nextId: string, reload = false): Promise<void> {
 		if (busy || !active) return;
 		if (!reload && nextId === (selectedDraft?.id ?? '')) return;
-		if ((draftDirty || uncertainMutation) && !window.confirm(text('当前编辑内容将被替换，继续？', 'Replace the current local edits?'))) {
+		if ((draftDirty || uncertainMutation) && !(await confirmAction({ message: text('当前编辑内容将被替换，继续？', 'Replace the current local edits?'), variant: 'warning' }))) {
 			selectedDraftId = selectedDraft?.id ?? '';
 			return;
 		}
@@ -174,9 +175,9 @@
 		}
 	}
 
-	function startNewDraft(): void {
+	async function startNewDraft(): Promise<void> {
 		if (busy) return;
-		if ((draftDirty || uncertainMutation) && !window.confirm(text('放弃本地编辑并新建草稿？未确认的请求可能已经保存，请先检查列表。', 'Discard local edits and start a new draft? An unconfirmed request may already be saved; inspect the list first.'))) return;
+		if ((draftDirty || uncertainMutation) && !(await confirmAction({ message: text('放弃本地编辑并新建草稿？未确认的请求可能已经保存，请先检查列表。', 'Discard local edits and start a new draft? An unconfirmed request may already be saved; inspect the list first.'), variant: 'warning' }))) return;
 		applyLoadedDraft(null);
 		uncertainMutation = false;
 		status = text('已开始新的草稿。', 'Started a new draft.');
@@ -211,7 +212,7 @@
 	}
 
 	async function deleteDraft(): Promise<void> {
-		if (!selectedDraft || busy || uncertainMutation || !window.confirm(text(`确认删除草稿“${selectedDraft.name}”及当前编辑？此操作不可撤销。`, `Delete draft "${selectedDraft.name}" and its local edits? This cannot be undone.`))) return;
+		if (!selectedDraft || busy || uncertainMutation || !(await confirmAction({ message: text(`确认删除草稿“${selectedDraft.name}”及当前编辑？此操作不可撤销。`, `Delete draft "${selectedDraft.name}" and its local edits? This cannot be undone.`), variant: 'danger' }))) return;
 		const context = beginDraftRequest('delete-draft');
 		if (!context) return;
 		let sent = false;
@@ -275,7 +276,7 @@
 
 	async function importRules(): Promise<void> {
 		if (busy) return;
-		if (draft.rules !== '[]' && !window.confirm(text('替换当前候选规则草稿？样本保持不变。', 'Replace the candidate rules draft? Samples will be kept.'))) return;
+		if (draft.rules !== '[]' && !(await confirmAction({ message: text('替换当前候选规则草稿？样本保持不变。', 'Replace the candidate rules draft? Samples will be kept.'), variant: 'warning' }))) return;
 		const sequence = ++requestSequence;
 		const request = new AbortController();
 		activeRequest = request;

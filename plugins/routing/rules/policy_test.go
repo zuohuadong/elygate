@@ -59,25 +59,25 @@ func TestRoutingPolicyPrepareAndInstallCompleteGeneration(t *testing.T) {
 	input = append(input, snapshotTestRule("not-prepared"))
 
 	require.NoError(t, store.InstallPreparedPolicy(ctx, prepared))
-	current := store.current.Load()
+	current := store.gen.current.Load()
 	require.Equal(t, 3, current.ChainMaxDepth())
 	require.Len(t, current.allRules, 3)
 	require.Len(t, old.GetScopedRules(ctx, "global", ""), 1)
 	require.Equal(t, "old", old.GetScopedRules(ctx, "global", "")[0].ID)
-	_, retained := store.adHoc.Load("ad-hoc")
+	_, retained := current.lookupProgram("ad-hoc")
 	require.False(t, retained)
 	engine, err := NewEngine(store, NewMockGovernanceStore(), NewMockLogger(), bifrost.Ptr(1))
 	require.NoError(t, err)
 	require.Equal(t, "new-step-3", evaluatePolicyModel(t, engine))
 	require.ErrorIs(t, store.InstallPreparedPolicy(ctx, prepared), ErrPolicyConflict)
-	require.Same(t, current, store.current.Load())
+	require.Same(t, current, store.gen.current.Load())
 
 	empty, err := store.PreparePolicy(ctx, nil, 1)
 	require.NoError(t, err)
 	require.NoError(t, store.InstallPreparedPolicy(ctx, empty))
 	require.False(t, store.HasRules(ctx))
 	require.Empty(t, store.GetAllRules(ctx))
-	require.Equal(t, 1, store.current.Load().ChainMaxDepth())
+	require.Equal(t, 1, store.gen.current.Load().ChainMaxDepth())
 	require.Len(t, current.GetScopedRules(ctx, "global", ""), 3, "old readers retain complete policy")
 }
 
@@ -190,7 +190,7 @@ func TestRoutingPolicyConcurrentInstallHasOneWinner(t *testing.T) {
 		}
 	}
 	require.Equal(t, 1, winners)
-	current := store.current.Load()
+	current := store.gen.current.Load()
 	require.True(t, current == first.next || current == second.next)
 }
 
@@ -201,25 +201,29 @@ func TestRoutingPolicyDepthUpdatesShareImmutableRulesAndSurviveCRUD(t *testing.T
 	prepared, err := store.PreparePolicy(ctx, policyTestChain("depth"), 2)
 	require.NoError(t, err)
 	require.NoError(t, store.InstallPreparedPolicy(ctx, prepared))
-	old := store.current.Load()
+	old := store.gen.current.Load()
 	require.NoError(t, store.UpdateChainMaxDepth(3))
-	current := store.current.Load()
+	current := store.gen.current.Load()
 	require.NotSame(t, old, current)
 	require.Equal(t, 2, old.ChainMaxDepth())
 	require.Equal(t, 3, current.ChainMaxDepth())
 	require.Same(t, &old.allRules[0], &current.allRules[0], "depth-only changes do not copy the rule slice")
 	for _, rule := range old.allRules {
-		require.Same(t, old.programs[rule.ID].program, current.programs[rule.ID].program)
+		oldProg, ok := old.lookupProgram(rule.ID)
+		currProg, ok2 := current.lookupProgram(rule.ID)
+		require.True(t, ok)
+		require.True(t, ok2)
+		require.Same(t, oldProg.program, currProg.program)
 	}
 	require.NoError(t, store.UpdateChainMaxDepth(3))
-	require.Same(t, current, store.current.Load(), "a no-op reload need not invalidate prepared candidates")
+	require.Same(t, current, store.gen.current.Load(), "a no-op reload need not invalidate prepared candidates")
 	for _, depth := range []int{0, -1} {
 		require.Error(t, store.UpdateChainMaxDepth(depth))
-		require.Same(t, current, store.current.Load())
+		require.Same(t, current, store.gen.current.Load())
 	}
 	require.NoError(t, store.UpsertRule(ctx, snapshotTestRule("unrelated")))
 	require.NoError(t, store.DeleteRule(ctx, "unrelated"))
-	require.Equal(t, 3, store.current.Load().ChainMaxDepth())
+	require.Equal(t, 3, store.gen.current.Load().ChainMaxDepth())
 }
 
 func TestRoutingPolicyInvalidCELRetainsUpstreamSkipBehavior(t *testing.T) {
@@ -254,7 +258,7 @@ func TestRoutingEvaluationPinsCompletePolicyAcrossInstall(t *testing.T) {
 	original, err := base.PreparePolicy(ctx, policyTestChain("old"), 2)
 	require.NoError(t, err)
 	require.NoError(t, base.InstallPreparedPolicy(ctx, original))
-	store := &pausedScopeStore{Store: base, entered: make(chan struct{}), resume: make(chan struct{})}
+	store := &pausedScopeStore{RuleStore: base, entered: make(chan struct{}), resume: make(chan struct{})}
 	var release sync.Once
 	t.Cleanup(func() { release.Do(func() { close(store.resume) }) })
 	depth := 10
@@ -307,7 +311,7 @@ func TestRoutingPolicySDKDepthRemainsUnmanagedBetweenEvaluations(t *testing.T) {
 	require.NoError(t, err)
 	second, err := NewEngine(store, NewMockGovernanceStore(), NewMockLogger(), &secondDepth)
 	require.NoError(t, err)
-	require.Zero(t, store.current.Load().ChainMaxDepth(), "constructing an Engine must not mutate its store")
+	require.Zero(t, store.gen.current.Load().ChainMaxDepth(), "constructing an Engine must not mutate its store")
 	require.Equal(t, "sdk-step-2", evaluatePolicyModel(t, first))
 	require.Equal(t, "sdk-step-3", evaluatePolicyModel(t, second))
 	firstDepth = 1

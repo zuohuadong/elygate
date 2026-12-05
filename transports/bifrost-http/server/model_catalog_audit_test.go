@@ -8,10 +8,12 @@ import (
 	"testing"
 
 	"github.com/fasthttp/router"
+	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/encrypt"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
 	"github.com/maximhq/bifrost/framework/modelcatalog/datasheet"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/controlplane"
@@ -98,7 +100,13 @@ func TestModelCatalogAuditThroughManagementRoute(t *testing.T) {
 			auditStore, err := controlplane.NewStore(ctx, cs)
 			require.NoError(t, err)
 			wrapped := &catalogAuditTestStore{ConfigStore: cs}
-			catalog := modelcatalog.NewTestCatalogWithDatasheet(datasheet.New(wrapped, noopTestLogger{}, datasheet.Config{}))
+			live, err := livestore.New()
+			require.NoError(t, err)
+			t.Cleanup(live.Close)
+			ds, err := datasheet.New(wrapped, live, noopTestLogger{}, datasheet.Config{})
+			require.NoError(t, err)
+			catalog, err := modelcatalog.NewTestCatalogWithDatasheet(ds)
+			require.NoError(t, err)
 			require.NoError(t, catalog.ReloadPricing(ctx))
 			if tc.refreshFails {
 				wrapped.refreshErr = errors.New("catalog reload unavailable")
@@ -115,11 +123,18 @@ func TestModelCatalogAuditThroughManagementRoute(t *testing.T) {
 				t.Cleanup(func() { cs.DB().Callback().Create().Remove("test:catalog-audit") })
 			}
 
-			cfg := &lib.Config{ConfigStore: wrapped, ModelCatalog: catalog, ClientConfig: &configstore.ClientConfig{}}
-			server := &BifrostHTTPServer{Config: cfg}
+			cfg := &lib.Config{ConfigStore: wrapped, LiveStore: live, ModelCatalog: catalog, ClientConfig: &configstore.ClientConfig{}}
+			client, err := bifrost.Init(ctx, schemas.BifrostConfig{
+				Account: lib.NewBaseAccount(cfg), Logger: noopTestLogger{}, InitialPoolSize: 1,
+			})
+			require.NoError(t, err)
+			t.Cleanup(client.Shutdown)
+			server := &BifrostHTTPServer{Config: cfg, Client: client}
 			hash, err := encrypt.Hash("catalog-test-password")
 			require.NoError(t, err)
-			auth := &handlers.AuthMiddleware{}
+			handlers.SetLogger(noopTestLogger{})
+			auth, err := handlers.InitAuthMiddleware(cs, nil, nil, "")
+			require.NoError(t, err)
 			auth.UpdateAuthConfig(&configstore.AuthConfig{
 				IsEnabled: true, AdminUserName: schemas.NewSecretVar("catalog-admin"),
 				AdminPassword: schemas.NewSecretVar(hash),
@@ -127,7 +142,9 @@ func TestModelCatalogAuditThroughManagementRoute(t *testing.T) {
 			audit := controlplane.NewHandler(auditStore, nil)
 			routes := router.New()
 			audit.RegisterRoutes(routes, auth.APIMiddleware())
-			handlers.NewProviderHandler(server, cfg, nil).RegisterRoutes(routes,
+			providerHandler, err := handlers.NewProviderHandler(server, cfg, client)
+			require.NoError(t, err)
+			providerHandler.RegisterRoutes(routes,
 				handlers.RecoveryMiddleware(handlers.NewCorsMiddleware(cfg)), auth.APIMiddleware(),
 				audit.ManagementAuditMiddleware(noopTestLogger{}))
 			batch := []handlers.ModelPricingAttributesEntry{
@@ -143,7 +160,7 @@ func TestModelCatalogAuditThroughManagementRoute(t *testing.T) {
 			}
 			body, err := json.Marshal(batch)
 			require.NoError(t, err)
-			authorization := "Basic " + base64.StdEncoding.EncodeToString([]byte("catalog-admin:catalog-test-password"))
+			authorization := "Bearer " + base64.StdEncoding.EncodeToString([]byte("catalog-admin:catalog-test-password"))
 			if tc.unauthorized {
 				authorization = ""
 			}
@@ -194,7 +211,7 @@ func TestModelCatalogAuditThroughManagementRoute(t *testing.T) {
 			} else {
 				require.Empty(t, events)
 			}
-			feed := catalogAuditRequest(routes, "GET", "/api/control-plane/audit-events", "Basic "+base64.StdEncoding.EncodeToString([]byte("catalog-admin:catalog-test-password")), "")
+			feed := catalogAuditRequest(routes, "GET", "/api/control-plane/audit-events", "Bearer "+base64.StdEncoding.EncodeToString([]byte("catalog-admin:catalog-test-password")), "")
 			require.Equal(t, 200, feed.Response.StatusCode())
 			require.NotContains(t, string(feed.Response.Body()), "private-description")
 			require.NotContains(t, string(feed.Response.Body()), "private-region")

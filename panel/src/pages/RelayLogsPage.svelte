@@ -4,6 +4,7 @@
 	import { Download, RefreshCw, Trash2, X } from '@lucide/svelte';
 	import { useTranslation } from '@svadmin/core/i18n';
 	import { displayError, prettyJson } from '../lib/forms';
+	import { confirmAction } from '../lib/confirm.svelte';
 	import { isJsonRecord, requestJson, type JsonRecord } from '../lib/api';
 	import { formatPagination, formatUsdCost } from '../lib/display-format';
 	import { emptyRelayLogFilters, relayLogParams, type RelayLogFilterInput } from '../lib/relay-management';
@@ -151,7 +152,7 @@
 	function showModal(dialog: HTMLDialogElement): { destroy: () => void } { dialog.showModal(); return { destroy: () => dialog.close() }; }
 	function toggle(id: string, checked: boolean): void { selectedIds = checked ? [...new Set([...selectedIds, id])] : selectedIds.filter((item) => item !== id); }
 	async function deleteSelected(): Promise<void> {
-		if (isMutating || !selectedIds.length || !window.confirm(text('确认删除选中的 Relay 日志？', 'Delete selected relay logs?'))) return;
+		if (isMutating || !selectedIds.length || !(await confirmAction({ message: text('确认删除选中的 Relay 日志？', 'Delete selected relay logs?'), variant: 'danger' }))) return;
 		isMutating = true; error = '';
 		try { await requestJson('/api/relay-logs', { method: 'DELETE', body: JSON.stringify({ ids: [...selectedIds] }) }); selectedIds = []; await load(); }
 		catch (cause) { error = displayError(cause, text('删除失败。', 'Delete failed.')); }

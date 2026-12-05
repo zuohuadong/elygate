@@ -2,11 +2,13 @@
 	import { getAppName } from '../lib/branding';
 	import { onMount } from 'svelte';
 	import { useTranslation } from '@svadmin/core/i18n';
-	import { FlaskConical, GitBranch, History, List, Plus } from '@lucide/svelte';
-	import { displayError, parseJsonObject, prettyJson } from '../lib/forms';
+	import { FlaskConical, GitBranch, History, List, Plus, Split } from '@lucide/svelte';
+	import { displayError, parseJsonObject, prettyJson, reportMutationError } from '../lib/forms';
+	import { confirmAction } from '../lib/confirm.svelte';
 	import { getListPayload, getTotal, isJsonRecord, requestJson, type JsonRecord } from '../lib/api';
 	import { formatPagination } from '../lib/display-format';
 	import RoutingSimulationPanel from '../lib/RoutingSimulationPanel.svelte';
+	import RoutingShadowPanel from '../lib/RoutingShadowPanel.svelte';
 	import RoutingReleases from '../lib/RoutingReleases.svelte';
 	import { buildRoutingFallbacks, routingFallbackDrafts, type RoutingFallbackDraft } from '../lib/routing-rules';
 
@@ -24,7 +26,7 @@
 	let isLoading = $state(true);
 	let isSaving = $state(false);
 	let modalContextSeq = 0;
-	let viewMode = $state<'list' | 'tree' | 'simulation' | 'releases'>('list');
+	let viewMode = $state<'list' | 'tree' | 'simulation' | 'releases' | 'shadow'>('list');
 	let error = $state('');
 	let notice = $state('');
 	let loadSeq = 0;
@@ -142,7 +144,7 @@
 				notice = i18n.t('elygate.saveSuccess');
 				await load();
 			}
-		} catch (cause) { error = displayError(cause, i18n.t('elygate.operationFailed')); }
+		} catch (cause) { error = reportMutationError(cause, i18n.t('elygate.operationFailed'), () => load()); }
 		finally { isSaving = false; }
 	}
 
@@ -152,16 +154,28 @@
 		try {
 			await requestJson(`/api/routing/rules/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify({ enabled: rule.enabled === false }) });
 			await load();
-		} catch (cause) { error = displayError(cause, i18n.t('elygate.operationFailed')); }
+		} catch (cause) { error = reportMutationError(cause, i18n.t('elygate.operationFailed'), () => load()); }
 		finally { endRuleBusy(id); }
 	}
 
+	const CEL_GOVERNANCE_TEMPLATES = [
+		{ label: 'model_region', expr: 'model_region == "cn-north"' },
+		{ label: 'model_data_class', expr: 'model_data_class == "confidential"' },
+		{ label: 'model_health', expr: 'model_health == "healthy"' },
+		{ label: 'model_capabilities', expr: '"vision" in model_capabilities' },
+	] as const;
+
+	function insertCelTemplate(expr: string): void {
+		const current = form.celExpression.trim();
+		form.celExpression = !current || current === 'true' ? expr : `${current} && ${expr}`;
+	}
+
 	async function remove(rule: JsonRecord): Promise<void> {
-		if (!window.confirm(i18n.t('elygate.confirmDelete'))) return;
+		if (!(await confirmAction({ message: i18n.t('elygate.confirmDelete'), variant: 'danger' }))) return;
 		const id = String(rule.id ?? '');
 		if (!beginRuleBusy(id)) return;
 		try { await requestJson(`/api/routing/rules/${encodeURIComponent(id)}`, { method: 'DELETE' }); await load(); }
-		catch (cause) { error = displayError(cause, i18n.t('elygate.operationFailed')); }
+		catch (cause) { error = reportMutationError(cause, i18n.t('elygate.operationFailed'), () => load()); }
 		finally { endRuleBusy(id); }
 	}
 
@@ -176,6 +190,7 @@
 				<button type="button" class:is-active={viewMode === 'list'} aria-pressed={viewMode === 'list'} onclick={() => (viewMode = 'list')}><List size={16} aria-hidden="true" />{i18n.t('elygate.tableView')}</button>
 				<button type="button" class:is-active={viewMode === 'tree'} aria-pressed={viewMode === 'tree'} onclick={() => (viewMode = 'tree')}><GitBranch size={16} aria-hidden="true" />{i18n.t('elygate.treeView')}</button>
 				<button type="button" class:is-active={viewMode === 'simulation'} aria-pressed={viewMode === 'simulation'} onclick={() => (viewMode = 'simulation')}><FlaskConical size={16} aria-hidden="true" />{i18n.t('elygate.routingSimulation')}</button>
+				<button type="button" class:is-active={viewMode === 'shadow'} aria-pressed={viewMode === 'shadow'} onclick={() => (viewMode = 'shadow')}><Split size={16} aria-hidden="true" />{i18n.locale === 'zh-CN' ? '在线灰度' : 'Shadow'}</button>
 				<button type="button" class:is-active={viewMode === 'releases'} aria-pressed={viewMode === 'releases'} onclick={() => (viewMode = 'releases')}><History size={16} aria-hidden="true" />{i18n.locale === 'zh-CN' ? '发布记录' : 'Releases'}</button>
 			</div>
 			{#if viewMode === 'list' || viewMode === 'tree'}<button class="primary" type="button" onclick={openCreate}><Plus size={16} aria-hidden="true" />{i18n.t('elygate.create')}</button>{/if}
@@ -185,6 +200,7 @@
 	{#if error}<div class="notice error" role="alert">{error}</div>{/if}{#if notice}<div class="notice success" role="status">{notice}</div>{/if}
 	{/if}
 	<div hidden={viewMode !== 'simulation'}><RoutingSimulationPanel active={viewMode === 'simulation'} /></div>
+	<div hidden={viewMode !== 'shadow'}><RoutingShadowPanel active={viewMode === 'shadow'} /></div>
 	<div hidden={viewMode !== 'releases'}><RoutingReleases active={viewMode === 'releases'} /></div>
 	{#if viewMode === 'list' || viewMode === 'tree'}
 	{#if viewMode === 'list'}
@@ -216,7 +232,7 @@
 	{#if isOpen}
 		<div class="modal-backdrop"><div class="modal" role="dialog" aria-modal="true"><header><h2>{editing ? i18n.t('elygate.edit') : i18n.t('elygate.create')} {i18n.t('elygate.routingRules')}</h2><button type="button" disabled={isSaving} onclick={() => { if (!isSaving) isOpen = false; }}>{i18n.t('elygate.close')}</button></header><fieldset disabled={isSaving}><form onsubmit={(event) => { event.preventDefault(); void save(); }}>
 		<div class="form-grid"><label>{i18n.t('elygate.name')}<input bind:value={form.name} /></label><label>{i18n.t('elygate.priority')}<input type="number" bind:value={form.priority} /></label><label class="wide">{i18n.t('elygate.description')}<input bind:value={form.description} /></label><label>{i18n.t('elygate.scope')}<select bind:value={form.scope}>{#each ['global', 'team', 'customer', 'virtual_key', 'user'] as scope (scope)}<option value={scope}>{scopeLabel(scope)}</option>{/each}</select></label>{#if form.scope !== 'global'}<label>{i18n.t('elygate.scopeId')}<input bind:value={form.scopeId} /></label>{/if}<label class="switch"><input type="checkbox" bind:checked={form.enabled} />{i18n.t('elygate.enabled')}</label><label class="switch"><input type="checkbox" bind:checked={form.chainRule} />{i18n.t('elygate.chainRule')}</label></div>
-		<label>{i18n.t('elygate.celExpression')}<textarea bind:value={form.celExpression} rows="4"></textarea><small>{i18n.t('elygate.celExamples')}</small></label>
+		<label>{i18n.t('elygate.celExpression')}<textarea bind:value={form.celExpression} rows="4"></textarea><small>{i18n.t('elygate.celExamples')}</small><div class="cel-templates" aria-label={i18n.locale === 'zh-CN' ? 'CEL 治理变量快捷模板' : 'CEL governance templates'}><span>{i18n.locale === 'zh-CN' ? '快捷变量：' : 'Quick vars:'}</span>{#each CEL_GOVERNANCE_TEMPLATES as tpl (tpl.label)}<button type="button" class="tpl-btn" onclick={() => insertCelTemplate(tpl.expr)}>{tpl.label}</button>{/each}</div></label>
 		<section><div class="section-heading"><h3>{i18n.t('elygate.routingTargets')} · {(totalWeight * 100).toFixed(0)}%</h3><button type="button" onclick={addTarget}>{i18n.t('elygate.addTarget')}</button></div>{#each form.targets as target, index (index)}<div class="target-row"><label>{i18n.t('elygate.provider')}<select bind:value={target.provider}><option value="">*</option>{#each providers as item (String(item.name))}<option value={String(item.name)}>{String(item.name)}</option>{/each}</select></label><label>{i18n.t('elygate.model')}<input bind:value={target.model} /></label><label>{i18n.t('elygate.keyId')}<input bind:value={target.key_id} /></label><label>{i18n.t('elygate.weight')}<input type="number" min="0" max="1" step="any" bind:value={target.weight} /></label><button type="button" onclick={() => removeTarget(index)}>×</button></div>{/each}</section>
 		<section><div class="section-heading"><div><h3>{i18n.t('elygate.fallbacks')}</h3><small>{i18n.t('elygate.fallbackFormatHint')}</small></div><button type="button" onclick={addFallback}>{i18n.t('elygate.addFallback')}</button></div><div class="fallback-grid">{#each form.fallbacks as fallback, index (index)}<div class="fallback-row"><input bind:value={fallback.value} placeholder="openai/gpt-4o" aria-label={`${i18n.t('elygate.fallbacks')} ${index + 1}`} /><input bind:value={fallback.keyId} placeholder={i18n.t('elygate.keyId')} aria-label={`${i18n.t('elygate.fallbacks')} ${index + 1} ${i18n.t('elygate.keyId')}`} /><button type="button" onclick={() => removeFallback(index)}>×</button></div>{:else}<p>{i18n.t('elygate.noFallbacks')}</p>{/each}</div></section>
 		<label class="query-editor">{i18n.t('elygate.queryBuilder')} JSON<textarea bind:value={form.query} rows="7"></textarea></label><footer><button type="button" disabled={isSaving} onclick={() => { if (!isSaving) isOpen = false; }}>{i18n.t('elygate.cancel')}</button><button class="primary" type="submit" disabled={isSaving}>{i18n.t('elygate.save')}</button></footer>
@@ -243,6 +259,9 @@
 	.priority span { align-items: center; background: var(--primary); border-radius: 50%; color: var(--primary-foreground); display: flex; height: 2rem; justify-content: center; width: 2rem; }
 	.rule-main header { align-items: start; display: flex; justify-content: space-between; }
 	.rule-main header span { color: var(--muted-foreground); font-size: .72rem; }
+	.cel-templates { align-items: center; display: flex; flex-wrap: wrap; gap: .35rem; margin-top: .35rem; }
+	.cel-templates span { color: var(--muted-foreground); font-size: .75rem; }
+	.tpl-btn { font-size: .74rem; padding: .2rem .5rem; }
 	.rule-main code { background: var(--muted); border-radius: .4rem; max-width: 50%; overflow: hidden; padding: .35rem .5rem; text-overflow: ellipsis; white-space: nowrap; }
 	.targets { display: flex; flex-wrap: wrap; gap: .35rem; margin-top: .55rem; }
 	.targets span { background: var(--muted); border-radius: 999px; font-size: .75rem; padding: .3rem .5rem; }

@@ -10,18 +10,14 @@ import (
 
 func TestMCPToolExecutionMetadataUsesDiscoveredAnnotations(t *testing.T) {
 	destructive := true
-	config := &schemas.MCPClientConfig{Name: "local"}
+	config := &schemas.MCPClientConfig{ID: "client-1", Name: "local"}
 	discovery := &schemas.MCPDiscovery{Tools: map[string]schemas.ChatTool{
 		"local-delete": {
 			Annotations: &schemas.MCPToolAnnotations{DestructiveHint: &destructive},
 		},
 	}}
-	m := &MCPManager{
-		clientMap: map[string]*schemas.MCPClientState{
-			"client-1": {Name: "local", ExecutionConfig: config},
-		},
-		discoveryStore: NewDiscoveryStore(nil, nil),
-	}
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(config), nil, nil, nil)
+	putClient(m, &schemas.MCPClientState{Name: "local", ExecutionConfig: config})
 	require.NoError(t, m.discoveryStore.SetDiscovery(context.Background(), config, discovery))
 	name := "local-delete"
 	metadata := m.mcpToolExecutionMetadata(context.Background(), &schemas.BifrostMCPRequest{

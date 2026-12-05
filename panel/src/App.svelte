@@ -1,9 +1,10 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { AdminApp } from '@svadmin/ui';
+	import { AdminApp, ConfirmDialog } from '@svadmin/ui';
 	import { builtinPresets } from '@svadmin/core';
 	import * as enterprisePanel from '@elygate/enterprise-panel';
-	import { ApiError, configureRequestErrorFormatter, getListPayload, getSessionStatus, requestJson } from './lib/api';
+	import { ApiError, configureRequestErrorFormatter, configureSavedNotAppliedFormatter, getListPayload, getSessionStatus, requestJson } from './lib/api';
+	import { confirmState, resolveConfirm } from './lib/confirm.svelte';
 	import { createBifrostAuthProvider } from './lib/auth';
 	import { stripBasePath, withBasePath } from './lib/base-path';
 	import { bifrostDataProvider } from './lib/data-provider';
@@ -129,6 +130,7 @@
 	}
 
 	configureRequestErrorFormatter((status) => labelFor(currentLocale, 'elygate.requestFailed').replace('{status}', String(status)));
+	configureSavedNotAppliedFormatter(() => labelFor(currentLocale, 'elygate.savedNotApplied'));
 	const bifrostAuthProvider = createBifrostAuthProvider(() => currentLocale, refreshAuthenticatedBootstrap);
 	const resources = $derived.by(() =>
 		createResources(currentLocale, includeDevelopmentResources, enterpriseResources, availableEnterpriseResources),
@@ -308,6 +310,17 @@
 		{/if}
 	{/if}
 {/key}
+
+<ConfirmDialog
+	open={confirmState.open}
+	title={confirmState.title ?? labelFor(currentLocale, 'elygate.confirmTitle')}
+	message={confirmState.message}
+	confirmText={confirmState.confirmText ?? labelFor(currentLocale, 'elygate.confirmAction')}
+	cancelText={confirmState.cancelText ?? labelFor(currentLocale, 'elygate.cancel')}
+	variant={confirmState.variant ?? 'warning'}
+	onconfirm={() => resolveConfirm(true)}
+	oncancel={() => resolveConfirm(false)}
+/>
 
 <style>
 	:global([data-svadmin-logo]),

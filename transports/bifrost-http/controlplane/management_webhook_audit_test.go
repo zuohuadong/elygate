@@ -14,6 +14,7 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	configtables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/encrypt"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/handlers"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/stretchr/testify/require"
@@ -25,32 +26,26 @@ type webhookAuditRouteManager struct {
 	fault  string
 }
 
-func (m webhookAuditRouteManager) ReloadWebhookEndpoint(ctx context.Context, id string) error {
+func (m webhookAuditRouteManager) ReloadWebhookEndpoint(ctx context.Context, id string, _ ...livestore.RefreshOption) error {
 	switch m.fault {
 	case "panic":
 		panic("test-only-webhook-reload-diagnostic")
 	case "error":
 		return errors.New("test-only-webhook-reload-diagnostic")
 	case "missing":
-		m.config.RemoveWebhookEndpoint(id)
-		return nil
+		return m.config.LiveStore.Refresh(ctx, []livestore.Ref{{Kind: livestore.KindWebhookEndpoint, ID: id, Remove: true}})
 	}
-	endpoint, err := m.config.ConfigStore.GetWebhookEndpointByID(ctx, id)
-	if err == nil {
-		m.config.SetWebhookEndpoint(endpoint)
-	}
-	return err
+	return m.config.LiveStore.Refresh(ctx, []livestore.Ref{{Kind: livestore.KindWebhookEndpoint, ID: id}})
 }
 
-func (m webhookAuditRouteManager) RemoveWebhookEndpoint(_ context.Context, id string) error {
+func (m webhookAuditRouteManager) RemoveWebhookEndpoint(ctx context.Context, id string) error {
 	switch m.fault {
 	case "panic":
 		panic("test-only-webhook-remove-diagnostic")
 	case "error":
 		return errors.New("test-only-webhook-remove-diagnostic")
 	}
-	m.config.RemoveWebhookEndpoint(id)
-	return nil
+	return m.config.LiveStore.Refresh(ctx, []livestore.Ref{{Kind: livestore.KindWebhookEndpoint, ID: id, Remove: true}})
 }
 
 type failingWebhookAuditWriteStore struct{ configstore.ConfigStore }
@@ -76,12 +71,7 @@ func TestManagementWebhookAuditAfterPersistence(t *testing.T) {
 	handlers.SetLogger(logger)
 	hash, err := encrypt.Hash("test-only-webhook-password")
 	require.NoError(t, err)
-	auth := &handlers.AuthMiddleware{}
-	auth.UpdateAuthConfig(&configstore.AuthConfig{
-		IsEnabled: true, AdminUserName: schemas.NewSecretVar("webhook-admin"),
-		AdminPassword: schemas.NewSecretVar(hash),
-	})
-	authorization := "Basic " + base64.StdEncoding.EncodeToString([]byte("webhook-admin:test-only-webhook-password"))
+	authorization := "Bearer " + base64.StdEncoding.EncodeToString([]byte("webhook-admin:test-only-webhook-password"))
 	const body = `{"name":"updated-webhook","url":"https://93.184.216.34/hook","events":["async_job.completed"],"headers":{"Authorization":"test-only-webhook-updated-header"}}`
 	// Each operation must distinguish rejection, failed writes, and post-commit reconciliation failure.
 	for _, mutation := range []struct {
@@ -102,6 +92,12 @@ func TestManagementWebhookAuditAfterPersistence(t *testing.T) {
 			t.Run(mutation.name+"/"+fault, func(t *testing.T) {
 				ctx := t.Context()
 				store, cs := testControlPlaneStore(t)
+				auth, err := handlers.InitAuthMiddleware(cs, nil, nil, "")
+				require.NoError(t, err)
+				auth.UpdateAuthConfig(&configstore.AuthConfig{
+					IsEnabled: true, AdminUserName: schemas.NewSecretVar("webhook-admin"),
+					AdminPassword: schemas.NewSecretVar(hash),
+				})
 				endpoint := &configtables.TableWebhookEndpoint{
 					ID: "audited-webhook", Name: "original-webhook", URL: "https://93.184.216.34/hook",
 					Events: []configtables.WebhookEvent{configtables.WebhookEventAsyncJobCompleted},
@@ -111,8 +107,12 @@ func TestManagementWebhookAuditAfterPersistence(t *testing.T) {
 					},
 				}
 				require.NoError(t, cs.CreateWebhookEndpoint(ctx, endpoint))
+				live, err := livestore.New()
+				require.NoError(t, err)
+				t.Cleanup(live.Close)
 				cfg := &lib.Config{ConfigStore: cs}
-				cfg.SetWebhookEndpoint(endpoint)
+				require.NoError(t, cfg.AttachLiveStore(live))
+				require.NoError(t, live.LoadAll(ctx, cs.DB()))
 				if fault == "write failure" {
 					cfg.ConfigStore = failingWebhookAuditWriteStore{cs}
 				}
@@ -126,12 +126,14 @@ func TestManagementWebhookAuditAfterPersistence(t *testing.T) {
 				}
 				if fault == "not found" {
 					require.NoError(t, cs.DeleteWebhookEndpoint(ctx, endpoint.ID))
-					cfg.RemoveWebhookEndpoint(endpoint.ID)
+					require.NoError(t, live.Refresh(ctx, []livestore.Ref{{Kind: livestore.KindWebhookEndpoint, ID: endpoint.ID, Remove: true}}))
 				}
 				audit := NewHandler(store, nil)
 				routes := router.New()
 				audit.RegisterRoutes(routes, auth.APIMiddleware())
-				handlers.NewWebhookHandler(webhookAuditRouteManager{cfg, fault}, cfg, nil).RegisterRoutes(routes,
+				webhookHandler, err := handlers.NewWebhookHandler(webhookAuditRouteManager{cfg, fault}, cfg, nil)
+				require.NoError(t, err)
+				webhookHandler.RegisterRoutes(routes,
 					handlers.RecoveryMiddleware(handlers.NewCorsMiddleware(&lib.Config{})),
 					auth.APIMiddleware(), audit.ManagementAuditMiddleware(logger))
 				mutationAuth := authorization
@@ -152,8 +154,7 @@ func TestManagementWebhookAuditAfterPersistence(t *testing.T) {
 				case fault == "invalid request":
 					wantStatus = 400
 				case fault == "write failure", fault == "panic",
-					fault == "error" && mutation.name != "delete",
-					fault == "missing" && mutation.name == "update":
+					(fault == "error" || fault == "missing") && mutation.name == "update":
 					wantStatus = 500
 				case mutation.name == "create":
 					wantStatus = 201
@@ -231,8 +232,14 @@ func TestManagementWebhookAuditAfterPersistence(t *testing.T) {
 					if wantStatus < 300 {
 						var responsePayload struct {
 							Secret string `json:"secret"`
+							Loaded bool   `json:"loaded"`
 						}
 						require.NoError(t, json.Unmarshal(response.Response.Body(), &responsePayload))
+						if fault == "error" {
+							require.False(t, responsePayload.Loaded)
+						} else if fault == "success" {
+							require.True(t, responsePayload.Loaded)
+						}
 						require.True(t, strings.HasPrefix(responsePayload.Secret, "whsec_"))
 						require.NotContains(t, string(serialized), responsePayload.Secret)
 						require.NotContains(t, string(feed.Response.Body()), responsePayload.Secret)

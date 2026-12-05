@@ -3,6 +3,7 @@
 	import { onMount } from 'svelte';
 	import { useTranslation } from '@svadmin/core/i18n';
 	import { displayError, parseJsonObject, prettyJson } from '../lib/forms';
+	import { confirmAction } from '../lib/confirm.svelte';
 	import { encodePathSegment, getListPayload, getTotal, isJsonRecord, requestJson, type JsonRecord } from '../lib/api';
 	import { columnLabelFor, columnValueFor } from '../lib/columns';
 	import { clampPaginationPage, formatPagination, paginationPageCount } from '../lib/display-format';
@@ -658,7 +659,7 @@
 
 	async function remove(record: JsonRecord): Promise<void> {
 		const id = recordId(record);
-		if (!id || !window.confirm(i18n.t('elygate.confirmDelete'))) return;
+		if (!id || !(await confirmAction({ message: i18n.t('elygate.confirmDelete'), variant: 'danger' }))) return;
 		const key = mutationKey('delete', record);
 		if (!beginMutation(key)) return;
 		error = '';
@@ -674,7 +675,7 @@
 	}
 
 	async function runAction(action: ResourceAction, record: JsonRecord): Promise<void> {
-		if (action.confirm && !window.confirm(i18n.t('elygate.confirmAction'))) return;
+		if (action.confirm && !(await confirmAction({ message: i18n.t('elygate.confirmAction'), variant: 'warning' }))) return;
 		const key = mutationKey(action, record);
 		if (!beginMutation(key)) return;
 		const childAtStart = childModal;

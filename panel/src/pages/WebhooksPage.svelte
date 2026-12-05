@@ -2,8 +2,9 @@
 	import { getAppName } from '../lib/branding';
 	import { onMount } from 'svelte';
 	import { useTranslation } from '@svadmin/core/i18n';
-	import { displayValue, getTotal, isJsonRecord, requestJson, type JsonRecord } from '../lib/api';
-	import { displayError, prettyJson } from '../lib/forms';
+	import { displayValue, getTotal, isJsonRecord, isResponseUnloaded, isSavedNotAppliedError, requestJson, type JsonRecord } from '../lib/api';
+	import { displayError, prettyJson, reportMutationError } from '../lib/forms';
+	import { confirmAction } from '../lib/confirm.svelte';
 	import { formatPagination } from '../lib/display-format';
 	import {
 		WEBHOOK_EVENTS,
@@ -48,6 +49,7 @@
 	let draft = $state<WebhookDraft>(emptyWebhookDraft());
 	let secretName = $state('');
 	let secretValue = $state('');
+	let secretNotApplied = $state(false);
 	let testEvent = $state<WebhookEvent>('async_job.completed');
 	let deliveries = $state.raw<JsonRecord[]>([]);
 	let deliveryTotal = $state(0);
@@ -168,14 +170,14 @@
 			if (!contextMatches) return;
 			modal = null;
 			detailContextSeq += 1;
-			if (!editingIdSnapshot && isJsonRecord(response) && typeof response.secret === 'string') revealSecret(isJsonRecord(response.endpoint) ? String(response.endpoint.name ?? draftSnapshot.name) : draftSnapshot.name, response.secret);
+			if (!editingIdSnapshot && isJsonRecord(response) && typeof response.secret === 'string') revealSecret(isJsonRecord(response.endpoint) ? String(response.endpoint.name ?? draftSnapshot.name) : draftSnapshot.name, response.secret, isResponseUnloaded(response));
 			else notice = text('Webhook 已更新。', 'Webhook updated.');
 			await load();
-		} catch (cause) { if (contextSnapshot === detailContextSeq && editingId === editingIdSnapshot && modal === 'editor') error = validationMessage(cause); }
+		} catch (cause) { if (contextSnapshot === detailContextSeq && editingId === editingIdSnapshot && modal === 'editor') error = isSavedNotAppliedError(cause) ? reportMutationError(cause, text('保存失败。', 'Failed to save.'), () => load()) : validationMessage(cause); }
 		finally { isSaving = false; }
 	}
 
-	function revealSecret(name: string, secret: string): void { secretName = name; secretValue = secret; modal = 'secret'; }
+	function revealSecret(name: string, secret: string, notApplied = false): void { secretName = name; secretValue = secret; secretNotApplied = notApplied; modal = 'secret'; }
 	async function copySecret(): Promise<void> {
 		try { await navigator.clipboard.writeText(secretValue); notice = text('Secret 已复制。', 'Secret copied.'); }
 		catch { error = text('无法访问剪贴板，请手动复制。', 'Clipboard unavailable; copy manually.'); }
@@ -185,20 +187,20 @@
 		const id = idOf(endpoint); if (!id || isSaving || busyId) return;
 		busyId = id; error = '';
 		try { await requestJson<unknown>(`/api/webhooks/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(endpointPayload(endpoint, { disabled: endpoint.disabled !== true })) }); notice = endpoint.disabled === true ? text('Webhook 已启用。', 'Webhook enabled.') : text('Webhook 已停用。', 'Webhook disabled.'); await load(); }
-		catch (cause) { error = displayError(cause, text('状态更新失败。', 'Failed to update status.')); }
+		catch (cause) { error = reportMutationError(cause, text('状态更新失败。', 'Failed to update status.'), () => load()); }
 		finally { busyId = ''; }
 	}
 
 	async function remove(endpoint: JsonRecord): Promise<void> {
-		const id = idOf(endpoint); if (!id || isSaving || busyId || !window.confirm(text(`确认删除 Webhook ${displayValue(endpoint.name)}？`, `Delete webhook ${displayValue(endpoint.name)}?`))) return;
+		const id = idOf(endpoint); if (!id || isSaving || busyId || !(await confirmAction({ message: text(`确认删除 Webhook ${displayValue(endpoint.name)}？`, `Delete webhook ${displayValue(endpoint.name)}?`), variant: 'danger' }))) return;
 		busyId = id; error = '';
 		try { await requestJson<unknown>(`/api/webhooks/${encodeURIComponent(id)}`, { method: 'DELETE' }); if (selected && idOf(selected) === id) closeModal(); notice = text('Webhook 已删除。', 'Webhook deleted.'); await load(); }
-		catch (cause) { error = displayError(cause, text('删除失败。', 'Failed to delete.')); }
+		catch (cause) { error = reportMutationError(cause, text('删除失败。', 'Failed to delete.'), () => load()); }
 		finally { busyId = ''; }
 	}
 
 	async function rotateSecret(endpoint: JsonRecord): Promise<void> {
-		const id = idOf(endpoint); if (!id || isSaving || busyId || !window.confirm(text('轮换后旧 Secret 将立即失效，确认继续？', 'The old secret becomes invalid immediately. Continue?'))) return;
+		const id = idOf(endpoint); if (!id || isSaving || busyId || !(await confirmAction({ message: text('轮换后旧 Secret 将立即失效，确认继续？', 'The old secret becomes invalid immediately. Continue?'), variant: 'warning' }))) return;
 		const contextSnapshot = detailContextSeq;
 		const modalSnapshot = modal;
 		const selectedSnapshot = idOf(selected ?? {});
@@ -208,9 +210,10 @@
 			const contextMatches = contextSnapshot === detailContextSeq && modal === modalSnapshot && (modalSnapshot !== 'detail' || selectedSnapshot === id);
 			if (!contextMatches) return;
 			if (!isJsonRecord(response) || typeof response.secret !== 'string') throw new Error(text('服务端未返回 Secret。', 'Server did not return a secret.'));
-			revealSecret(String(isJsonRecord(response.endpoint) ? response.endpoint.name ?? endpoint.name : endpoint.name), response.secret);
+			revealSecret(String(isJsonRecord(response.endpoint) ? response.endpoint.name ?? endpoint.name : endpoint.name), response.secret, isResponseUnloaded(response));
+			await load();
 		} catch (cause) {
-			if (contextSnapshot === detailContextSeq && modal === modalSnapshot && (modalSnapshot !== 'detail' || selectedSnapshot === id)) error = displayError(cause, text('Secret 轮换失败。', 'Failed to rotate secret.'));
+			if (contextSnapshot === detailContextSeq && modal === modalSnapshot && (modalSnapshot !== 'detail' || selectedSnapshot === id)) error = reportMutationError(cause, text('Secret 轮换失败。', 'Failed to rotate secret.'), () => load());
 		}
 		finally { if (busyId === id) busyId = ''; }
 	}
@@ -229,7 +232,7 @@
 	}
 
 	async function redeliver(delivery: JsonRecord): Promise<void> {
-		const id = idOf(delivery); if (!id || isSaving || busyId || !window.confirm(text('确认重新投递该事件？', 'Redeliver this event?'))) return;
+		const id = idOf(delivery); if (!id || isSaving || busyId || !(await confirmAction({ message: text('确认重新投递该事件？', 'Redeliver this event?'), variant: 'info' }))) return;
 		const endpointId = selected ? idOf(selected) : ''; const contextSnapshot = detailContextSeq;
 		busyId = id; error = '';
 		try {
@@ -264,7 +267,7 @@
 			<section class="tuning"><h3>{text('投递调优', 'Delivery tuning')}</h3><p>{text('留空或 0 使用投递工作器默认值。', 'Leave blank or use 0 for worker defaults.')}</p><div class="form-grid">{#each tuningFields as field (field.key)}<label>{text(field.zh, field.en)}<input type="number" min="0" bind:value={draft[field.key]} placeholder={String(field.fallback)} disabled={isSaving} /></label>{/each}</div></section>
 				<footer><button type="button" disabled={isSaving || !!busyId} onclick={closeModal}>{text('取消', 'Cancel')}</button><button class="primary" type="button" disabled={isSaving || !!busyId} onclick={() => void save()}>{isSaving ? text('保存中…', 'Saving…') : text('保存', 'Save')}</button></footer>
 		{/if}
-		{#if modal === 'secret'}<div class="secret-panel"><p>{text('此 Secret 只显示一次。关闭前请复制到接收端配置；之后只能轮换，无法重新读取。', 'This secret is shown once. Copy it into the receiver configuration before closing; it cannot be read again, only rotated.')}</p><label>{text('端点', 'Endpoint')}<input readonly value={secretName} /></label><label>Secret<textarea readonly rows="4" value={secretValue}></textarea></label><button class="primary" type="button" onclick={() => void copySecret()}>{text('复制 Secret', 'Copy secret')}</button></div>{/if}
+		{#if modal === 'secret'}<div class="secret-panel">{#if secretNotApplied}<div class="notice warning" role="status">{i18n.t('elygate.secretSavedNotApplied')}</div>{/if}<p>{text('此 Secret 只显示一次。关闭前请复制到接收端配置；之后只能轮换，无法重新读取。', 'This secret is shown once. Copy it into the receiver configuration before closing; it cannot be read again, only rotated.')}</p><label>{text('端点', 'Endpoint')}<input readonly value={secretName} /></label><label>Secret<textarea readonly rows="4" value={secretValue}></textarea></label><button class="primary" type="button" onclick={() => void copySecret()}>{text('复制 Secret', 'Copy secret')}</button></div>{/if}
 		{#if modal === 'detail' && selected}
 			<div class="detail-actions"><label>{text('测试事件', 'Test event')}<select bind:value={testEvent} disabled={!!busyId}>{#each WEBHOOK_EVENTS as event (event)}<option value={event}>{eventLabel(event)}</option>{/each}</select></label><button class="primary" type="button" disabled={!!busyId || isSaving} onclick={() => void testEndpoint()}>{text('发送测试', 'Send test')}</button><button type="button" disabled={!!busyId || isSaving} onclick={() => { closeModal(); openEdit(selected!); }}>{text('编辑配置', 'Edit configuration')}</button><button type="button" disabled={!!busyId || isSaving} onclick={() => void rotateSecret(selected!)}>{text('轮换 Secret', 'Rotate secret')}</button></div>
 			<div class="detail-grid"><article><h3>{text('订阅与安全', 'Subscriptions and security')}</h3><dl><div><dt>{text('事件', 'Events')}</dt><dd>{displayValue(selected.events)}</dd></div><div><dt>{text('附带响应', 'Include response')}</dt><dd>{selected.include_response === true ? text('是', 'Yes') : text('否', 'No')}</dd></div><div><dt>{text('私有网络', 'Private network')}</dt><dd>{selected.allow_private_network === true ? text('允许', 'Allowed') : text('禁止', 'Blocked')}</dd></div><div><dt>{text('请求头', 'Headers')}</dt><dd><code>{prettyJson(selected.headers, '{}')}</code></dd></div></dl></article><article><h3>{text('运行状态', 'Runtime status')}</h3><dl><div><dt>{text('状态', 'Status')}</dt><dd>{selected.disabled === true ? text('停用', 'Disabled') : text('启用', 'Enabled')}</dd></div><div><dt>{text('连续失败', 'Consecutive failures')}</dt><dd>{displayValue(selected.consecutive_failures || 0)}</dd></div><div><dt>{text('最近成功', 'Last success')}</dt><dd>{date(selected.last_success_at)}</dd></div><div><dt>{text('最近失败', 'Last failure')}</dt><dd>{date(selected.last_failure_at)}</dd></div></dl></article></div>
@@ -313,6 +316,7 @@
 	.notice { border-radius: .65rem; margin-top: .8rem; padding: .75rem 1rem; }
 	.notice.error { background: color-mix(in oklch, var(--destructive) 10%, transparent); color: var(--destructive); }
 	.notice.success { background: color-mix(in oklch, var(--primary) 10%, transparent); color: var(--primary); }
+	.notice.warning { background: color-mix(in oklch, var(--warning, #d97706) 14%, transparent); border: 1px solid color-mix(in oklch, var(--warning, #d97706) 35%, transparent); color: var(--foreground); margin-top: 0; }
 	.modal-backdrop { align-items: center; background: rgb(0 0 0 / .55); display: flex; inset: 0; justify-content: center; padding: 1rem; position: fixed; z-index: 100; }
 	.modal { background: var(--card); border: 1px solid var(--border); border-radius: 1rem; display: grid; gap: 1rem; max-height: 92vh; max-width: 820px; overflow: auto; padding: 1.15rem; width: 100%; }
 	.modal.wide { max-width: 1180px; }

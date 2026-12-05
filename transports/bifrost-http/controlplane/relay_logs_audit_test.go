@@ -81,7 +81,7 @@ func TestRelayLogsDeletionAuditThroughManagementRoute(t *testing.T) {
 				RequestBody: ptr("private-log-content"),
 			}})
 			require.NoError(t, err)
-			cfg := &lib.Config{ConfigStore: cs, LogsStore: logs}
+			cfg := &lib.Config{ConfigStore: cs, LogsStore: logs, ClientConfig: &configstore.ClientConfig{}}
 			if tc.deleteFails {
 				cfg.LogsStore = failingRelayDeletionStore{logs}
 			}
@@ -96,7 +96,8 @@ func TestRelayLogsDeletionAuditThroughManagementRoute(t *testing.T) {
 
 			hash, err := encrypt.Hash("relay-test-password")
 			require.NoError(t, err)
-			auth := &handlers.AuthMiddleware{}
+			auth, err := handlers.InitAuthMiddleware(cs, nil, nil, "")
+			require.NoError(t, err)
 			auth.UpdateAuthConfig(&configstore.AuthConfig{
 				IsEnabled: true, AdminUserName: schemas.NewSecretVar("relay-admin"),
 				AdminPassword: schemas.NewSecretVar(hash),
@@ -104,10 +105,11 @@ func TestRelayLogsDeletionAuditThroughManagementRoute(t *testing.T) {
 			audit := NewHandler(store, nil)
 			routes := router.New()
 			audit.RegisterRoutes(routes, auth.APIMiddleware())
-			relayHandler := handlers.NewRelaysHandler(relay.NewManager(cs, nil), nil, cfg, nil)
+			relayHandler, err := handlers.NewRelaysHandler(relay.NewManager(cs, nil), struct{ handlers.RelayManager }{}, cfg, struct{ handlers.GovernanceManager }{})
+			require.NoError(t, err)
 			relayHandler.RegisterRoutes(routes, auth.APIMiddleware(), audit.ManagementAuditMiddleware(logger))
 			relayHandler.RegisterLogRoutes(routes, auth.APIMiddleware(), audit.ManagementAuditMiddleware(logger))
-			authorization := "Basic " + base64.StdEncoding.EncodeToString([]byte("relay-admin:relay-test-password"))
+			authorization := "Bearer " + base64.StdEncoding.EncodeToString([]byte("relay-admin:relay-test-password"))
 			mutationAuth := authorization
 			if tc.unauthorized {
 				mutationAuth = ""

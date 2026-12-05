@@ -14,12 +14,12 @@
     "copy-build": "rm -rf ../transports/bifrost-http/ui && cp -R out ../transports/bifrost-http/ui"
   },
   "dependencies": {
-    "@lucide/svelte": "1.37.0",
-    "@svadmin/core": "0.67.0",
-    "@svadmin/ui": "0.102.0",
-    "@tanstack/svelte-query": "^6.3.5",
+    "@lucide/svelte": "1.88.0",
+    "@svadmin/core": "0.84.5",
+    "@svadmin/ui": "0.139.0",
+    "@tanstack/svelte-query": "^6.4.5",
     "highlight.js": "^11.12.0",
-    "isomorphic-dompurify": "^3.23.0",
+    "isomorphic-dompurify": "^4.7.0",
     "marked": "^18.1.1",
     "marked-highlight": "^2.2.4",
     "yaml": "2.9.1"
@@ -28,7 +28,7 @@
     "@sveltejs/vite-plugin-svelte": "^7.3.1",
     "@tailwindcss/vite": "^4.3.3",
     "@types/papaparse": "5.5.2",
-    "svelte": "^5.57.2",
+    "svelte": "^5.59.1",
     "svelte-check": "^4.7.7",
     "tailwindcss": "^4.3.3",
     "typescript": "^6.0.3",

@@ -13,14 +13,14 @@ import (
 )
 
 type rejectingPolicyDepthStore struct {
-	rules.Store
+	rules.RuleStore
 }
 
 func (rejectingPolicyDepthStore) UpdateChainMaxDepth(int) error {
 	return errors.New("depth update rejected")
 }
 
-type customPolicyStore struct{ rules.Store }
+type customPolicyStore struct{ rules.RuleStore }
 
 func TestRoutingPluginInitializesSnapshotDepth(t *testing.T) {
 	for _, depth := range []*int{nil, bifrost.Ptr(2)} {

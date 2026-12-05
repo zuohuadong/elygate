@@ -15,12 +15,14 @@ func TestRoutingEvaluationRefreshesModelGovernanceAcrossChain(t *testing.T) {
 	require.NoError(t, err)
 
 	first := snapshotTestRule("select-candidate")
+	first.Priority = 0
 	first.CelExpression = `model == "incoming"`
 	first.ChainRule = true
 	first.Targets = []tables.TableRoutingTarget{{Model: bifrost.Ptr("restricted-model"), Weight: 1}}
 	require.NoError(t, store.UpsertRule(context.Background(), first))
 
 	second := snapshotTestRule("enforce-data-class")
+	second.Priority = 1
 	second.CelExpression = `model_data_class == "restricted" && "vision" in model_capabilities`
 	second.Targets = []tables.TableRoutingTarget{{Provider: bifrost.Ptr("azure"), Model: bifrost.Ptr("restricted-model"), Weight: 1}}
 	require.NoError(t, store.UpsertRule(context.Background(), second))
@@ -51,12 +53,14 @@ func TestRoutingEvaluationDoesNotReuseInitialModelGovernanceAcrossChain(t *testi
 	require.NoError(t, err)
 
 	first := snapshotTestRule("select-candidate-without-resolver")
+	first.Priority = 0
 	first.CelExpression = `model == "incoming"`
 	first.ChainRule = true
 	first.Targets = []tables.TableRoutingTarget{{Model: bifrost.Ptr("unresolved-target"), Weight: 1}}
 	require.NoError(t, store.UpsertRule(context.Background(), first))
 
 	second := snapshotTestRule("must-not-inherit-data-class")
+	second.Priority = 1
 	second.CelExpression = `model_data_class == "restricted"`
 	second.Targets = []tables.TableRoutingTarget{{Provider: bifrost.Ptr("azure"), Model: bifrost.Ptr("unresolved-target"), Weight: 1}}
 	require.NoError(t, store.UpsertRule(context.Background(), second))

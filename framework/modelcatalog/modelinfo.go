@@ -5,9 +5,11 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"time"
 
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/livestore"
 )
 
 // ModelGovernanceBlockReason returns the normalized catalog health state when
@@ -29,8 +31,14 @@ func (mc *ModelCatalog) ModelGovernanceBlockReason(provider schemas.ModelProvide
 		health = mc.datasheet.GetModelGovernanceHealth(model, provider)
 	} else {
 		health = mc.modelGovernanceHealth.GetOrCompute(
-			string(provider)+"\x00"+model,
-			func() string { return mc.datasheet.GetModelGovernanceHealth(model, provider) },
+			livestore.EncodeKey(string(provider), model),
+			func() (string, time.Duration, bool) {
+				v := mc.datasheet.GetModelGovernanceHealth(model, provider)
+				if v == "" || !mc.listedFor(provider, model) {
+					return v, catalogNegativeTTL, true
+				}
+				return v, 0, true
+			},
 		)
 	}
 	health = strings.ToLower(health)

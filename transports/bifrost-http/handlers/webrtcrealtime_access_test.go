@@ -6,11 +6,11 @@ import (
 	"strconv"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/fasthttp/router"
 	openaiProvider "github.com/maximhq/bifrost/core/providers/openai"
 	"github.com/maximhq/bifrost/core/schemas"
-	"github.com/maximhq/bifrost/framework/kvstore"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	bfws "github.com/maximhq/bifrost/transports/v2/bifrost-http/websocket"
 	"github.com/pion/webrtc/v4"
@@ -20,12 +20,10 @@ import (
 
 func TestWebRTCRelayChecksResolvedVirtualKeyBeforeSelectingKey(t *testing.T) {
 	gateway := newLiveOwnerTestGateway(t, nil)
-	kv, err := kvstore.New(kvstore.Config{})
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, kv.Close()) })
-	require.NoError(t, kv.Set(buildRealtimeEphemeralKeyMappingKey("ek_mapped"), realtimeEphemeralKeyMapping{
+	_, tables := realtimeKeysForTest(t)
+	tables.RealtimeKeys.PutWithTTL(buildRealtimeEphemeralKeyMappingKey("ek_mapped"), lib.RealtimeKeyMapping{
 		VirtualKey: "sk-bf-mapped", KeyID: "key-1", ProviderToken: "ek_provider",
-	}))
+	}, time.Minute)
 
 	// Include mapped tokens, direct keys, and transport-only provider tokens.
 	cases := []struct {
@@ -49,8 +47,9 @@ func TestWebRTCRelayChecksResolvedVirtualKeyBeforeSelectingKey(t *testing.T) {
 	}
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
-			handler := NewWebRTCRealtimeHandler(gateway.client, gateway.config)
-			handler.handlerStore = testHandlerStore{kv: kv}
+			handler, err := NewWebRTCRealtimeHandler(gateway.client, gateway.config)
+			require.NoError(t, err)
+			handler.handlerStore = testHandlerStore{tables: tables}
 			t.Cleanup(handler.Close)
 			var seen []string
 			var denied error
@@ -133,7 +132,8 @@ func (probe webRTCBindingPolicyProbe) CheckVirtualKeyValueAccess(ctx context.Con
 
 func TestWebRTCRoutesRejectInactiveVirtualKey(t *testing.T) {
 	gateway := newLiveOwnerTestGateway(t, nil)
-	handler := NewWebRTCRealtimeHandler(gateway.client, gateway.config)
+	handler, err := NewWebRTCRealtimeHandler(gateway.client, gateway.config)
+	require.NoError(t, err)
 	handler.handlerStore = testHandlerStore{}
 	t.Cleanup(handler.Close)
 	var seen []string

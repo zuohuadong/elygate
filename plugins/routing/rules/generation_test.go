@@ -122,7 +122,7 @@ func TestRuleGenerationCachesCompilationFailures(t *testing.T) {
 	require.Same(t, firstErr, secondErr)
 	// The request view has no dependency on the compiler after publication,
 	// including negative entries.
-	store.celEnv = nil
+	store.gen.celEnv = nil
 	_, err = pinned.GetProgram(ctx, brokenRule)
 	require.Same(t, firstErr, err)
 	program, err := current.GetProgram(ctx, snapshotTestRule("good"))
@@ -207,7 +207,7 @@ func TestRuleGenerationConcurrentWritersAndReaders(t *testing.T) {
 }
 
 // An external store implementing only the original interface remains supported.
-type legacyRuleStore struct{ Store }
+type legacyRuleStore struct{ RuleStore }
 
 func TestRuleGenerationLegacyStoreContract(t *testing.T) {
 	store, err := NewLocalStore(context.Background(), NewMockLogger(), nil)
@@ -241,7 +241,7 @@ func TestRuleGenerationDirectCompilationMatchesExpression(t *testing.T) {
 }
 
 type pausedScopeStore struct {
-	Store
+	RuleStore
 	entered   chan struct{}
 	resume    chan struct{}
 	once      sync.Once
@@ -256,14 +256,14 @@ func (s *pausedScopeStore) pause() {
 }
 
 func (s *pausedScopeStore) GetScopedRules(ctx context.Context, scope, scopeID string) []*tables.TableRoutingRule {
-	rules := s.Store.GetScopedRules(ctx, scope, scopeID)
+	rules := s.RuleStore.GetScopedRules(ctx, scope, scopeID)
 	s.pause()
 	return rules
 }
 
 func (s *pausedScopeStore) Snapshot() ReadStore {
 	s.snapshots.Add(1)
-	return pausedScopeView{s.Store.(Snapshotter).Snapshot(), s}
+	return pausedScopeView{s.RuleStore.(Snapshotter).Snapshot(), s}
 }
 
 type pausedScopeView struct {
@@ -283,7 +283,7 @@ func TestRoutingEvaluationPinsOneGenerationAcrossScopes(t *testing.T) {
 	rule := snapshotTestRule("moved")
 	rule.Scope, rule.ScopeID, rule.CelExpression = "virtual_key", bifrost.Ptr("key"), "false"
 	require.NoError(t, base.UpsertRule(context.Background(), rule))
-	store := &pausedScopeStore{Store: base, entered: make(chan struct{}), resume: make(chan struct{})}
+	store := &pausedScopeStore{RuleStore: base, entered: make(chan struct{}), resume: make(chan struct{})}
 	var release sync.Once
 	t.Cleanup(func() { release.Do(func() { close(store.resume) }) })
 	depth := 10

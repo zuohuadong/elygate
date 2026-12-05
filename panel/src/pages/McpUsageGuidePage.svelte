@@ -4,6 +4,7 @@
 	import { getBasePath } from '../lib/base-path';
 	import { useTranslation } from '@svadmin/core/i18n';
 	import { displayError } from '../lib/forms';
+	import { confirmAction } from '../lib/confirm.svelte';
 	import { getListPayload, isJsonRecord, requestJson, type JsonRecord } from '../lib/api';
 	import { configFormFromDocument } from '../lib/config-form';
 
@@ -63,12 +64,12 @@
 		return value.split(secret).join(masked);
 	}
 
-	function toggleSecret(): void {
+	async function toggleSecret(): Promise<void> {
 		if (revealSecret) {
 			revealSecret = false;
 			return;
 		}
-		if (!window.confirm(i18n.t('elygate.mcpRevealConfirm'))) return;
+		if (!(await confirmAction({ message: i18n.t('elygate.mcpRevealConfirm'), variant: 'warning' }))) return;
 		revealSecret = true;
 	}
 

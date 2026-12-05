@@ -4,6 +4,7 @@
 	import { useTranslation } from '@svadmin/core/i18n';
 	import { displayValue, getListPayload, getTotal, isJsonRecord, requestJson, type JsonRecord } from '../lib/api';
 	import { displayError } from '../lib/forms';
+	import { confirmAction } from '../lib/confirm.svelte';
 	import { formatPagination } from '../lib/display-format';
 	import {
 		PRICING_SCOPE_KINDS,
@@ -255,7 +256,7 @@
 				method = editingRecord ? 'PUT' : 'POST';
 			} else {
 					const wasAligned = editingRecord?.calendar_aligned === true;
-					if (editingRecord && !wasAligned && governanceSnapshot.calendarAligned && !window.confirm(text('启用日历对齐会把当前周期重置到日/周/月边界，确认继续？', 'Enabling calendar alignment snaps the current period to a day/week/month boundary. Continue?'))) return;
+					if (editingRecord && !wasAligned && governanceSnapshot.calendarAligned && !(await confirmAction({ message: text('启用日历对齐会把当前周期重置到日/周/月边界，确认继续？', 'Enabling calendar alignment snaps the current period to a day/week/month boundary. Continue?'), variant: 'warning' }))) return;
 					payload = buildGovernancePayload(governanceSnapshot, entityKind, Boolean(editingRecord) || entityKind === 'provider');
 					if (entityKind === 'provider') { path = `/api/governance/providers/${encodeURIComponent(governanceSnapshot.provider)}`; method = 'PUT'; }
 					else { path = contextId ? `/api/governance/${resourceName}/${encodeURIComponent(contextId)}` : `/api/governance/${resourceName}`; method = contextId ? 'PUT' : 'POST'; }
@@ -271,7 +272,7 @@
 	}
 
 	async function remove(record: JsonRecord): Promise<void> {
-		const id = idOf(record); if (!id || isSaving || busyId || !window.confirm(text(`确认删除 ${nameOf(record)} 的治理配置？`, `Delete governance configuration for ${nameOf(record)}?`))) return;
+		const id = idOf(record); if (!id || isSaving || busyId || !(await confirmAction({ message: text(`确认删除 ${nameOf(record)} 的治理配置？`, `Delete governance configuration for ${nameOf(record)}?`), variant: 'danger' }))) return;
 		busyId = id; error = ''; notice = '';
 		try {
 			const path = isPricing ? `/api/governance/pricing-overrides/${encodeURIComponent(id)}` : entityKind === 'provider' ? `/api/governance/providers/${encodeURIComponent(id)}` : `/api/governance/${resourceName}/${encodeURIComponent(id)}`;

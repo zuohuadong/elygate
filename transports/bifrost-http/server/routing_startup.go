@@ -70,7 +70,7 @@ func initRoutingPlugin(ctx context.Context, options *routing.Config, config *lib
 		return nil, err
 	}
 	if policy == nil {
-		return routing.Init(ctx, options, logger, config.ConfigStore, governancePlugin)
+		return routing.Init(ctx, options, logger, config.ConfigStore, config.LiveStore, governancePlugin)
 	}
 	store, err := preparedRoutingStore(ctx, policy)
 	if err != nil {

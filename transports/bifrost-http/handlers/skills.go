@@ -64,13 +64,12 @@ type BumpAllSkillsVersionRequest struct {
 	Bump string `json:"bump"`
 }
 
-// NewSkillsHandler creates a new SkillsHandler.
-// objectStore may be nil; when nil, file uploads fall back to DB blobs.
-func NewSkillsHandler(store configstore.ConfigStore, objectStore objectstore.ObjectStore) *SkillsHandler {
-	if store == nil {
-		return nil
-	}
-	return &SkillsHandler{store: store, objectStore: objectStore}
+// NewSkillsHandler creates a new SkillsHandler. store is nil when the config store is disabled;
+// the routes then answer 503 from RequireConfigStoreMiddleware.
+// objectStore may be nil; when nil, file uploads fall back to DB blobs. Nothing is required, so the
+// error is always nil.
+func NewSkillsHandler(store configstore.ConfigStore, objectStore objectstore.ObjectStore) (*SkillsHandler, error) {
+	return &SkillsHandler{store: store, objectStore: objectStore}, nil
 }
 
 // RegisterRoutes registers the routes for the SkillsHandler.
@@ -633,19 +632,31 @@ func (h *SkillsHandler) shiftVersion(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	targetName := id
+	shiftedName := id
 	if before != nil {
-		targetName = before.Name
+		shiftedName = before.Name
 	}
-	lib.RecordAuditChange(ctx, "skill.version_shifted", "skill", id, targetName, auditSkill(before), nil)
-	skill, err := h.store.GetSkill(ctx, id)
+	// The shift also rewrites the per-version fields, which only the read-back knows, so the fallback covers just these on both sides.
+	var previous any
+	if before != nil {
+		previous = map[string]any{"id": id, "name": shiftedName, "latest_version": before.LatestVersion}
+	}
+	written := map[string]any{"id": id, "name": shiftedName, "latest_version": req.Version}
+	rec := lib.RecordAuditChange(ctx, "skill.version_shifted", "skill", id, shiftedName, previous, written)
+
+	// The read-back is retried as a reload's re-read is, so one failed read does not fail the answer.
+	skill, err := lib.ReadDBRowWithRetries(ctx, func(readCtx context.Context) (*tables.TableSkill, error) {
+		return h.store.GetSkill(readCtx, id)
+	})
 	if err != nil {
 		logger.Error("failed to reload skill after version shift: %v", err)
 		SendError(ctx, fasthttp.StatusInternalServerError, "version shifted but failed to reload skill")
 		return
 	}
 
-	updateLastSkillAuditAfter(ctx, auditSkill(skill))
+	// The read-back has every field, so the full diff replaces the fallback.
+	rec.Discard()
+	lib.RecordAuditChange(ctx, "skill.version_shifted", "skill", id, shiftedName, auditSkill(before), auditSkill(skill))
 
 	SendJSON(ctx, map[string]any{
 		"skill": skill,
@@ -713,15 +724,17 @@ func (h *SkillsHandler) updateSkill(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	lib.RecordAuditChange(ctx, "skill.updated", "skill", skill.ID, skill.Name, before, nil)
-	reloadedSkill, err := h.store.GetSkill(ctx, id)
+	rec := lib.RecordAuditChange(ctx, "skill.updated", "skill", id, skill.Name, before, auditSkill(skill))
+	reloadedSkill, err := lib.ReadDBRowWithRetries(ctx, func(readCtx context.Context) (*tables.TableSkill, error) {
+		return h.store.GetSkill(readCtx, id)
+	})
 	if err != nil {
 		logger.Error("failed to reload skill after update: %v", err)
 		SendError(ctx, fasthttp.StatusInternalServerError, "skill updated but failed to reload skill")
 		return
 	}
 
-	updateLastSkillAuditAfter(ctx, auditSkill(reloadedSkill))
+	rec.SetAfter(auditSkill(reloadedSkill))
 
 	SendJSON(ctx, map[string]any{
 		"skill": reloadedSkill,
@@ -792,16 +805,6 @@ func auditSkill(skill *tables.TableSkill) any {
 		"skill_md_bytes":         len(skill.SkillMDBody),
 		"files":                  files,
 	}
-}
-
-func updateLastSkillAuditAfter(ctx *fasthttp.RequestCtx, after any) {
-	changes, ok := ctx.UserValue(configstore.AuditChangesUserValueKey).([]configstore.AuditChange)
-	if !ok || len(changes) == 0 {
-		return
-	}
-	last := len(changes) - 1
-	changes[last].After = lib.AuditSnapshot(after)
-	ctx.SetUserValue(configstore.AuditChangesUserValueKey, changes)
 }
 
 // skillMapKeys lists a map's keys in order. Free-form skill maps are recorded by key only, since their values may hold secrets.

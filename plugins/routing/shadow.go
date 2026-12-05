@@ -59,7 +59,7 @@ type ShadowEvaluator struct {
 // NewShadowEvaluator constructs a bounded evaluator. sampleRate must be in
 // [0,1], and queueSize must be positive.
 func NewShadowEvaluator(
-	store rules.Store,
+	store rules.RuleStore,
 	governance rules.GovernanceStore,
 	logger schemas.Logger,
 	chainMaxDepth int,

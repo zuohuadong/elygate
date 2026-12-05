@@ -14,25 +14,69 @@ export interface SessionStatus {
 	[key: string]: unknown;
 }
 
+export const SAVED_NOT_APPLIED_CODE = 'saved_not_applied';
+
 export class ApiError extends Error {
 	public readonly status: number;
 	public readonly payload: unknown;
+	public readonly code?: string;
 
 	public constructor(status: number, message: string, payload?: unknown) {
 		super(message);
 		this.name = 'ApiError';
 		this.status = status;
 		this.payload = payload;
+		this.code = extractErrorCode(payload);
 	}
 }
 
 export type RequestErrorFormatter = (status: number) => string;
+export type SavedNotAppliedFormatter = () => string;
 
 const defaultRequestErrorFormatter: RequestErrorFormatter = (status) => `HTTP ${status}`;
+const defaultSavedNotAppliedFormatter: SavedNotAppliedFormatter = () => '';
 let requestErrorFormatter = defaultRequestErrorFormatter;
+let savedNotAppliedFormatter = defaultSavedNotAppliedFormatter;
 
 export function configureRequestErrorFormatter(formatter?: RequestErrorFormatter): void {
 	requestErrorFormatter = formatter ?? defaultRequestErrorFormatter;
+}
+
+export function configureSavedNotAppliedFormatter(formatter?: SavedNotAppliedFormatter): void {
+	savedNotAppliedFormatter = formatter ?? defaultSavedNotAppliedFormatter;
+}
+
+export function formatSavedNotAppliedError(): string {
+	return savedNotAppliedFormatter();
+}
+
+function extractErrorCode(payload: unknown): string | undefined {
+	if (!isJsonRecord(payload)) return undefined;
+	if (typeof payload.code === 'string' && payload.code.trim()) return payload.code.trim();
+	if (isJsonRecord(payload.error) && typeof payload.error.code === 'string' && payload.error.code.trim()) {
+		return payload.error.code.trim();
+	}
+	return undefined;
+}
+
+export function isSavedNotAppliedError(error: unknown): boolean {
+	return error instanceof ApiError && error.code === SAVED_NOT_APPLIED_CODE;
+}
+
+export function isResponseUnloaded(payload: unknown): boolean {
+	if (!isJsonRecord(payload)) return false;
+	if (payload.loaded === false) return true;
+	if (isJsonRecord(payload.loaded)) {
+		return Object.values(payload.loaded).some((applied) => applied === false);
+	}
+	return false;
+}
+
+export function unloadedKeys(payload: unknown): string[] {
+	if (!isJsonRecord(payload) || !isJsonRecord(payload.loaded)) return [];
+	return Object.entries(payload.loaded)
+		.filter(([, applied]) => applied === false)
+		.map(([key]) => key);
 }
 
 function errorMessageFrom(value: unknown, depth = 0): string {

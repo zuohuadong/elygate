@@ -1,4 +1,4 @@
-import type { JsonRecord } from './api';
+import { formatSavedNotAppliedError, isSavedNotAppliedError, type JsonRecord } from './api';
 
 export function parseJsonObject(value: string, label: string, invalidMessage = 'Invalid JSON'): JsonRecord {
 	if (!value.trim()) return {};
@@ -30,5 +30,15 @@ export function csv(value: string): string[] {
 }
 
 export function displayError(error: unknown, fallback: string): string {
+	if (isSavedNotAppliedError(error)) {
+		return formatSavedNotAppliedError() || (error instanceof Error && error.message ? error.message : fallback);
+	}
 	return error instanceof Error && error.message ? error.message : fallback;
+}
+
+export function reportMutationError(error: unknown, fallback: string, onSavedNotApplied?: () => unknown): string {
+	if (isSavedNotAppliedError(error)) {
+		void onSavedNotApplied?.();
+	}
+	return displayError(error, fallback);
 }

@@ -3,6 +3,7 @@
 	import { ChevronLeft, ChevronRight, RefreshCw, Rocket, Square, Undo2 } from '@lucide/svelte';
 	import { useTranslation } from '@svadmin/core/i18n';
 	import { ApiError, requestJson } from './api';
+	import { confirmAction } from './confirm.svelte';
 	import { displayError } from './forms';
 	import { routingDraftRecovery } from './routing-drafts';
 	import { parseRoutingPolicyVersionPage, ROUTING_VERSION_PAGE_SIZE, ROUTING_VERSION_PATH, type RoutingPolicyVersionSummary } from './routing-policy-versions';
@@ -110,7 +111,7 @@
 
 	async function rollback(release: RoutingRelease): Promise<void> {
 		if (busy || !head || !release.application || release.epoch >= head.epoch) return;
-		if (!window.confirm(text(`确认回滚到代次 #${release.epoch}？`, `Roll back to epoch #${release.epoch}?`))) return;
+		if (!(await confirmAction({ message: text(`确认回滚到代次 #${release.epoch}？`, `Roll back to epoch #${release.epoch}?`), variant: 'warning' }))) return;
 		const expectedEpoch = head.epoch;
 		const pending = pendingMutation?.operation === 'rollback' &&
 			pendingMutation.expectedEpoch === expectedEpoch &&

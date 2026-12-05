@@ -20,6 +20,10 @@ import (
 // IsPrivate() does not cover it.
 var cgnat = netip.MustParsePrefix("100.64.0.0/10")
 
+// benchmarking is RFC 2544 inter-network testing space (198.18.0.0/15), also
+// commonly hijacked by local TUN/Fake-IP resolvers for synthetic answers.
+var benchmarking = netip.MustParsePrefix("198.18.0.0/15")
+
 // teredo is the RFC 4380 Teredo tunnelling prefix. Note the /32: only
 // 2001:0000::/32 is Teredo, so ordinary global unicast under 2001::/16 (e.g.
 // 2001:4860::/32) is untouched.
@@ -86,7 +90,7 @@ func IsPublicIP(ip net.IP) bool {
 		addr = embedded
 	}
 
-	if addr.IsLoopback() || addr.IsPrivate() || cgnat.Contains(addr) ||
+	if addr.IsLoopback() || addr.IsPrivate() || cgnat.Contains(addr) || benchmarking.Contains(addr) ||
 		addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() ||
 		addr.IsMulticast() || addr.IsUnspecified() || addr.IsInterfaceLocalMulticast() ||
 		addr == netip.AddrFrom4([4]byte{255, 255, 255, 255}) {

@@ -5,6 +5,7 @@
 	import { useTranslation } from '@svadmin/core/i18n';
 	import { displayValue, getTotal, isJsonRecord, requestJson, type JsonRecord } from '../lib/api';
 	import { displayError, parseJsonObject, prettyJson, csv } from '../lib/forms';
+	import { confirmAction } from '../lib/confirm.svelte';
 	import { isSafeOAuthRedirect } from '../lib/oauth-consent';
 	import { columnValueFor } from '../lib/columns';
 	import { formatPagination } from '../lib/display-format';
@@ -287,7 +288,7 @@
 		const id = clientId(record);
 		if (!id || busyId) return;
 		const config = clientConfig(record);
-		if (action === 'delete' && !window.confirm(text(`确认删除 MCP 客户端 ${stringValue(config.name)}？`, `Delete MCP client ${stringValue(config.name)}?`))) return;
+		if (action === 'delete' && !(await confirmAction({ message: text(`确认删除 MCP 客户端 ${stringValue(config.name)}？`, `Delete MCP client ${stringValue(config.name)}?`), variant: 'danger' }))) return;
 		busyId = id; error = ''; notice = '';
 		try {
 			if (action === 'reconnect') await requestJson<unknown>(`/api/mcp/client/${encodeURIComponent(id)}/reconnect`, { method: 'POST' });
@@ -373,7 +374,7 @@
 	async function libraryAction(record: JsonRecord | null, action: 'sync' | 'delete'): Promise<void> {
 		const id = record ? recordId(record) : 'sync';
 		if (busyId) return;
-		if (action === 'delete' && record && !window.confirm(text(`从目录移除 ${stringValue(record.name)}？已安装实例不受影响。`, `Remove ${stringValue(record.name)} from the library? Installed instances are unaffected.`))) return;
+		if (action === 'delete' && record && !(await confirmAction({ message: text(`从目录移除 ${stringValue(record.name)}？已安装实例不受影响。`, `Remove ${stringValue(record.name)} from the library? Installed instances are unaffected.`), variant: 'danger' }))) return;
 		busyId = id; error = '';
 		try {
 			await requestJson<unknown>(action === 'sync' ? '/api/mcp/library/force-sync' : `/api/mcp/library/${encodeURIComponent(id)}`, { method: action === 'sync' ? 'POST' : 'DELETE' });
@@ -391,7 +392,7 @@
 			window.location.assign(withBasePath(`/workspace/mcp-sessions/auth?flow=${encodeURIComponent(id)}${suffix}`));
 			return;
 		}
-		if (action === 'revoke' && !window.confirm(text('确认撤销该 MCP 凭据？', 'Revoke this MCP credential?'))) return;
+		if (action === 'revoke' && !(await confirmAction({ message: text('确认撤销该 MCP 凭据？', 'Revoke this MCP credential?'), variant: 'danger' }))) return;
 		busyId = id; error = '';
 		try {
 			if (action === 'reauth') {
@@ -408,7 +409,7 @@
 
 	async function revokeGrant(record: JsonRecord): Promise<void> {
 		const id = recordId(record);
-		if (!id || busyId || !window.confirm(text('确认撤销该 OAuth 授权？', 'Revoke this OAuth grant?'))) return;
+		if (!id || busyId || !(await confirmAction({ message: text('确认撤销该 OAuth 授权？', 'Revoke this OAuth grant?'), variant: 'danger' }))) return;
 		busyId = id; error = '';
 		try { await requestJson<unknown>(`/api/oauth2/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }); notice = text('OAuth 授权已撤销。', 'OAuth grant revoked.'); await refreshData(); }
 		catch (cause) { error = displayError(cause, text('撤销失败。', 'Failed to revoke.')); }

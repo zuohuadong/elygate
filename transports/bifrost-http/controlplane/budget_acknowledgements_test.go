@@ -330,7 +330,7 @@ func TestBudgetAcknowledgementsBasicAndSessionUseTrustedActor(t *testing.T) {
 		request.Request.SetRequestURI("http://admin.test" + path)
 		request.Request.Header.SetMethod("PUT")
 		request.Request.Header.SetContentType("application/json")
-		request.Request.Header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte("operator:"+password)))
+		request.Request.Header.Set("Authorization", "Bearer "+base64.StdEncoding.EncodeToString([]byte("operator:"+password)))
 		request.Request.SetBodyString(`{"acknowledged":true}`)
 		r.Handler(request)
 		if password == "wrong" {

@@ -3,6 +3,7 @@
 	import { useTranslation } from '@svadmin/core/i18n';
 	import { getAppName } from '../lib/branding';
 	import { displayError } from '../lib/forms';
+	import { confirmAction } from '../lib/confirm.svelte';
 	import { formatUsdCost } from '../lib/display-format';
 	import { usageTimeRange, type UsageSummary } from '../lib/control-plane-usage';
 	import { budgetEndpoint, budgetLimits, type BudgetLimits } from '../lib/control-plane-budgets';
@@ -449,9 +450,9 @@
 		catch (cause) { handleError(cause, text('预算金额无效', 'Invalid budget amount')); }
 	}
 
-	function clearBudget(): void {
-		if (window.confirm(text('清除该资源的日预算和月预算？', 'Clear daily and monthly budgets for this resource?'))) {
-			void replaceBudget({ daily_budget: null, monthly_budget: null });
+	async function clearBudget(): Promise<void> {
+		if (await confirmAction({ message: text('清除该资源的日预算和月预算？', 'Clear daily and monthly budgets for this resource?'), variant: 'warning' })) {
+			await replaceBudget({ daily_budget: null, monthly_budget: null });
 		}
 	}
 
@@ -513,7 +514,7 @@
 	}
 
 	async function revokeBinding(binding: BindingRow): Promise<void> {
-		if (!window.confirm(text('撤销后该密钥立即失效，是否继续？', 'Revoking invalidates this key immediately. Continue?'))) return;
+		if (!(await confirmAction({ message: text('撤销后该密钥立即失效，是否继续？', 'Revoking invalidates this key immediately. Continue?'), variant: 'danger' }))) return;
 		saving = true;
 		error = '';
 		notice = '';

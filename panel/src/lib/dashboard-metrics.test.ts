@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { bucketLatencyAverage, providerMetric, sumProviderMetric, weightedAverage } from './dashboard-metrics';
+import { bucketLatencyAverage, providerMetric, sanitizeCsvCell, sumProviderMetric, weightedAverage } from './dashboard-metrics';
 
 describe('dashboard metric aggregation', () => {
 	test('weights latency buckets by request count instead of summing averages', () => {
@@ -18,5 +18,14 @@ describe('dashboard metric aggregation', () => {
 			bucket,
 			{ by_provider: { 'Agnes-AI': { total_requests: 8 } } },
 		], 'Agnes-AI', 'total_requests')).toBe(20);
+	});
+
+	test('neutralizes CSV formula-injection payloads', () => {
+		expect(sanitizeCsvCell('=cmd|"/C calc"!A0')).toBe(`"'=cmd|""/C calc""!A0"`);
+		expect(sanitizeCsvCell('  +1+1')).toBe(`"'  +1+1"`);
+		expect(sanitizeCsvCell('-2+3')).toBe(`"'-2+3"`);
+		expect(sanitizeCsvCell('@SUM(A1:A2)')).toBe(`"'@SUM(A1:A2)"`);
+		expect(sanitizeCsvCell('\tHYPERLINK("x")')).toBe(`"'\tHYPERLINK(""x"")"`);
+		expect(sanitizeCsvCell('gpt-4o-mini')).toBe('"gpt-4o-mini"');
 	});
 });

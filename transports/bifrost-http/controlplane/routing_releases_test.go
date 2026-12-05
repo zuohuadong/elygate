@@ -16,6 +16,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configtables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/plugins/routing"
 	"github.com/maximhq/bifrost/plugins/routing/rules"
 	"github.com/stretchr/testify/require"
@@ -382,15 +383,19 @@ func TestRoutingReleaseSurvivesDatabaseCloseAndReopen(t *testing.T) {
 	clientConfig, err := cs.GetClientConfig(ctx)
 	require.NoError(t, err)
 	require.Equal(t, 7, clientConfig.RoutingChainMaxDepth)
+	live, err := livestore.New()
+	require.NoError(t, err)
+	t.Cleanup(live.Close)
+	require.NoError(t, live.LoadAll(ctx, cs.DB()))
 	plugin, err := routing.Init(ctx, &routing.Config{ChainMaxDepth: &clientConfig.RoutingChainMaxDepth},
-		rules.NewMockLogger(), cs, routing.NewMockGovernance())
+		rules.NewMockLogger(), cs, live, routing.NewMockGovernance())
 	require.NoError(t, err)
 	defer func() { require.NoError(t, plugin.Cleanup()) }()
-	runtimeStore := plugin.GetRuleStore().(*rules.LocalStore)
+	runtimeStore := plugin.GetRuleStore()
 	runtimeRules := runtimeStore.GetAllRules(ctx)
 	require.Len(t, runtimeRules, 1, "restart must load the durable live policy, not the pending desired version")
 	require.Equal(t, "live-before-restart", runtimeRules[0].ID)
-	require.Equal(t, 7, runtimeStore.Snapshot().(interface{ ChainMaxDepth() int }).ChainMaxDepth(),
+	require.Equal(t, 7, runtimeStore.(rules.Snapshotter).Snapshot().(interface{ ChainMaxDepth() int }).ChainMaxDepth(),
 		"pending desired depth must not enter the serving generation")
 	engine, err := rules.NewEngine(runtimeStore, rules.NewMockGovernanceStore(), rules.NewMockLogger(), &clientConfig.RoutingChainMaxDepth)
 	require.NoError(t, err)

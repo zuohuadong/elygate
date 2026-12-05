@@ -4,6 +4,7 @@
 	import { useTranslation } from '@svadmin/core/i18n';
 	import { isJsonRecord, requestJson, type JsonRecord } from '../lib/api';
 	import { displayError } from '../lib/forms';
+	import { confirmAction } from '../lib/confirm.svelte';
 	import {
 		COMPLEXITY_KEYWORD_KEYS,
 		buildComplexityPayload,
@@ -77,7 +78,7 @@
 	}
 
 	async function resetComplexity(): Promise<void> {
-		if (!window.confirm(text('确认恢复内置阈值和全部默认关键词？', 'Restore built-in thresholds and all default keywords?'))) return;
+		if (!(await confirmAction({ message: text('确认恢复内置阈值和全部默认关键词？', 'Restore built-in thresholds and all default keywords?'), variant: 'warning' }))) return;
 		isSaving = true; error = ''; notice = '';
 		try {
 			const response = await requestJson<unknown>('/api/governance/complexity-analyzer-config/reset', { method: 'POST' });

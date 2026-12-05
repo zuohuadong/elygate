@@ -4,6 +4,7 @@
 	import { withBasePath } from '../lib/base-path';
 	import { useTranslation } from '@svadmin/core/i18n';
 	import { displayError, parseJsonArray, parseJsonObject, prettyJson } from '../lib/forms';
+	import { confirmAction } from '../lib/confirm.svelte';
 	import { getListPayload, isJsonRecord, requestJson, type JsonRecord } from '../lib/api';
 
 	interface Props { resourceName: string; }
@@ -206,7 +207,7 @@
 	}
 
 	async function shiftVersion(version: string): Promise<void> {
-		if (!selected || isActionBusy || isSaving || isUploading || !window.confirm(i18n.t('elygate.confirmAction'))) return;
+		if (!selected || isActionBusy || isSaving || isUploading || !(await confirmAction({ message: i18n.t('elygate.confirmAction'), variant: 'warning' }))) return;
 		const skillId = String(selected.id);
 		isActionBusy = true;
 		const sequence = ++actionSeq;
@@ -247,7 +248,7 @@
 	}
 
 	async function cleanupOrphans(): Promise<void> {
-		if (isActionBusy || isSaving || isUploading || !window.confirm(i18n.t('elygate.confirmAction'))) return;
+		if (isActionBusy || isSaving || isUploading || !(await confirmAction({ message: i18n.t('elygate.confirmAction'), variant: 'danger' }))) return;
 		isActionBusy = true;
 		try {
 			const payload = await requestJson<JsonRecord>('/api/skills/files/orphans', { method: 'DELETE' });
@@ -257,7 +258,7 @@
 	}
 
 	async function removeSkill(): Promise<void> {
-		if (!selected || isActionBusy || isSaving || isUploading || !window.confirm(i18n.t('elygate.confirmDelete'))) return;
+		if (!selected || isActionBusy || isSaving || isUploading || !(await confirmAction({ message: i18n.t('elygate.confirmDelete'), variant: 'danger' }))) return;
 		const skillId = String(selected.id);
 		isActionBusy = true;
 		const sequence = ++actionSeq;

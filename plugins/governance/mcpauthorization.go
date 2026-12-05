@@ -1,6 +1,7 @@
 package governance
 
 import (
+	"context"
 	"fmt"
 	"time"
 
@@ -167,4 +168,10 @@ func hasMCPShortLivedExecutionAuthorization(ctx *schemas.BifrostContext, req *sc
 		approval.toolName != "" &&
 		req.ClientName == approval.clientName &&
 		req.GetToolName() == approval.toolName
+}
+
+// IsMCPAllowedForUser reports whether userID may call the MCP client named mcpClientName. This
+// governance grants MCP access by virtual key only and knows no users, so it allows none.
+func (p *GovernancePlugin) IsMCPAllowedForUser(_ context.Context, _, _ string) bool {
+	return false
 }

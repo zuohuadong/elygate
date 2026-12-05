@@ -59,6 +59,25 @@ upstream UI.
 - **Enterprise extension**: capability-gated menu plus a build-time page override; direct URLs retain an explicit fallback.
 - **Public flow**: direct-navigation page outside the svadmin hash router.
 
+## Upstream 3dafb0263 Integration Boundary
+
+- Virtual-key ownership is exclusive: a key can belong to a Team, Customer or
+  BusinessUnit, or be unassigned. The independent panel uses one owner-type
+  selector and one owner ID, not simultaneous Team and Customer fields.
+- Ordinary edits omit unchanged ownership, including BusinessUnit ownership.
+  Switching submits only the new owner; explicit removal submits all three
+  owner fields as `null`. Selecting an owner type without an ID blocks saving
+  and renders a field-level error.
+- This is the upstream contract, not a legacy Elygate compatibility layer or
+  migration. The upstream `ui/` remains separate from `panel/`.
+- Regression coverage includes all three owner types, unchanged updates,
+  switching, clearing, creation, empty IDs and invalid multi-owner responses.
+  The 2026-11-14 local run passed 473 panel tests, Svelte diagnostics, an
+  isolated Vite production build and 20 fixture browser checks, including
+  1440x1000, 375x812 light/dark and 812x375 dark reduced-motion screenshots.
+  The browser fixture made five intercepted writes and no backend writes.
+  Local test results do not imply production or external-provider acceptance.
+
 ## Upstream 248db77d0 integration boundary
 
 - The backend includes upstream relay configuration, relay grants, relay logs,
@@ -144,6 +163,28 @@ upstream UI.
   and complete governance audit snapshots remain separate acceptance
   boundaries. These editors do not claim complete upstream UI parity.
 
+## Upstream 2d04dd263 & SVAdmin 0.139.0 integration boundary
+
+- Panel dependencies are upgraded to `@svadmin/core` `0.84.5` and `@svadmin/ui`
+  `0.139.0`, and all interactive confirmations across `panel/src/` use a
+  centralized `@svadmin/ui` `ConfirmDialog` (`panel/src/lib/confirm.svelte.ts`
+  mounted in `App.svelte`) with zero `window.confirm` calls remaining.
+- Panel mutations handle upstream `#10793` `saved_not_applied` reload failures
+  and `loaded: false` / per-key `loaded` warnings cleanly across shared form
+  and MCP governance handlers.
+- Routing Rules adds an Online Shadow Evaluation workflow backed by
+  `GET`/`PUT`/`DELETE /api/control-plane/routing/shadow` (`RoutingShadowPanel.svelte`)
+  plus quick-insert CEL governance expression templates (`model_region`,
+  `model_data_class`, `model_health`, `model_capabilities`).
+- MCP Governance closure extends `McpLogsPage.svelte` with `risk_level`,
+  `approval_state` and `governance_decision` filters, table Verdict badges and
+  a drawer Governance Verdict summary, and updates `McpKillSwitchesPage.svelte`
+  to use `ConfirmDialog`, token dismissal and `reportMutationError`.
+- Dashboard metrics remove hardcoded vendor model assumptions (`isZeroCostModel`)
+  and sanitize CSV exports (`sanitizeCsvCell`) against spreadsheet formula
+  injection. Live PostgreSQL 18 and production cluster browser acceptance remain
+  separate from local unit and fixture checks.
+
 ## OSS and shared management routes
 
 | Legacy route(s) | Panel surface | API contract | Status |
@@ -154,16 +195,16 @@ upstream UI.
 | `/workspace/relay-logs` | relay-logs | `/api/relay-logs*`, fixed applied time bounds, attribution/cost filters, list/stats/histogram/top-endpoints, details, selected deletion and bounded CSV export | Dedicated, local browser acceptance PASS_SCOPED; live/production acceptance separate |
 | `/workspace/relays` | relay-endpoints | `/api/relays*`, `/api/relays/openapi-spec`, full replacement CRUD, all auth schemes, structured usage/streaming/routes configuration and unsaved usage preview | Dedicated, OpenAPI import and structured editors |
 | `/workspace/logs/connectors`, `/workspace/observability` | connectors | `/api/plugins`, `/api/plugins/{name}` | Dedicated |
-| `/workspace/mcp-logs`, legacy `/workspace/logs/mcp-logs` | mcp-logs | `/api/mcp-logs*` | Dedicated |
+| `/workspace/mcp-logs`, legacy `/workspace/logs/mcp-logs` | mcp-logs | `/api/mcp-logs*` with `risk_level`, `approval_state`, `governance_decision` filters and drawer Verdict inspection | Dedicated |
 | `/workspace/providers` | providers | `/api/providers*`, provider/key refresh routes | Dedicated |
 | provider API-key fragment under `/workspace/providers` | provider-keys | `/api/providers/{provider}/keys*`; SageMaker, cloud/OAuth configs, custom-base credential rules and endpoint flags | Dedicated + Alias |
 | provider governance fragment under `/workspace/providers` | provider-governance | `/api/providers`, `/api/governance/providers*` budgets, rate limits and calendar alignment | Dedicated |
 | `/workspace/model-catalog` | model-catalog | `/api/providers`, `/api/models`, `/api/models/details`, `/api/models/catalog`, log stats/histograms | Dedicated |
 | `/workspace/model-limits`, `/workspace/providers/model-limits` | model-configs, budgets, rate-limits | `/api/governance/model-configs*` | Dedicated + Alias |
-| `/workspace/routing-rules`, `/workspace/routing-rules/tree`, `/workspace/providers/routing-rules` | routing-rules list/tree + offline simulation, saved drafts and immutable version history | `/api/routing/rules*` for CRUD and complete snapshot import; `/api/control-plane/routing/simulate` for administrator-only offline evaluation; `/api/control-plane/routing/drafts*` for paginated draft CRUD and revision capture; `/api/control-plane/routing/versions*` for paginated immutable history/read | Dedicated + Alias; SQLite/PostgreSQL draft/version browser workflow locally PASS_SCOPED, not publication/Shadow/rollback |
+| `/workspace/routing-rules`, `/workspace/routing-rules/tree`, `/workspace/providers/routing-rules` | routing-rules list/tree + offline simulation, saved drafts, immutable version history and online Shadow evaluation | `/api/routing/rules*` for CRUD and complete snapshot import; `/api/control-plane/routing/simulate` for administrator-only offline evaluation; `/api/control-plane/routing/shadow` for runtime shadow configuration, reports and teardown; `/api/control-plane/routing/drafts*` for paginated draft CRUD and revision capture; `/api/control-plane/routing/versions*` for paginated immutable history/read | Dedicated + Alias; local unit and Go tests pass, live Postgres/production acceptance separate |
 | `/workspace/complexity-router` | complexity-router / complexity-analyzer | `/api/governance/complexity-analyzer-config`, ordered tier spectrum, normalized keyword groups, reset and hot reload | Dedicated + Alias |
 | `/workspace/custom-pricing`, `/workspace/custom-pricing/overrides` | pricing-config, model-catalog, pricing-overrides | `/api/config`, `/api/pricing/force-sync`, `/api/governance/pricing-overrides*` scopes, model patterns, request types, full numeric patch | Dedicated |
-| `/workspace/governance/virtual-keys`, `/workspace/virtual-keys` | virtual-keys | `/api/governance/virtual-keys*`, relay grants with unchanged omission and explicit deny-all `[]` | Dedicated + Alias |
+| `/workspace/governance/virtual-keys`, `/workspace/virtual-keys` | virtual-keys | `/api/governance/virtual-keys*`, exclusive Team/Customer/BusinessUnit ownership, relay grants with unchanged omission and explicit deny-all `[]` | Dedicated + Alias |
 | `/workspace/governance/teams` | teams | `/api/governance/teams*` customer assignment, multi-budget, rate limits, calendar alignment | Dedicated |
 | `/workspace/governance/customers` | customers | `/api/governance/customers*` multi-budget, rate limits, calendar alignment | Dedicated |
 | `/workspace/governance` | virtual-keys | canonical governance entry | Alias |
@@ -366,21 +407,19 @@ upstream UI.
   source errors and empty pages are distinct; stale/unmounted reads cannot
   overwrite the active scope.
 
-## Routing Release Read Model
+## Routing Release Workflow
 
-- The routing-rules release view reads
-  `GET /api/control-plane/routing/releases?limit=25&offset=0`.
-  The response contains `head`, descending `releases`, `limit` and `offset`
-  from one database snapshot. The separate authenticated
-  `GET /api/control-plane/routing/releases/head` validates the same durable
-  evidence but is not combined with a separately fetched history in the panel.
-- Current pending, current acknowledged and superseded generations are distinct.
-  Application receipts prove historical installation, not process readiness;
-  readiness remains explicitly unverified. Corrupt/missing current installation
-  evidence fails closed. Idempotency keys are never serialized.
-- This is a read-only checkpoint, not publication/rollback UI completion or
-  production acceptance. The API-fixture browser matrix passes, while live
-  gateway/session browser acceptance remains open.
+- `RoutingReleases.svelte` implements both the release read model
+  (`GET /api/control-plane/routing/releases?limit=25&offset=0`) and
+  idempotent publication (`POST /api/control-plane/routing/releases/publish`)
+  plus confirmed rollback (`POST /api/control-plane/routing/releases/rollback`).
+- The response contains `head`, descending `releases`, `limit` and `offset`
+  from one database snapshot. Current pending, current acknowledged and
+  superseded generations remain distinct, and corrupt/missing installation
+  evidence fails closed with client-generated idempotency keys preserved across
+  retryable 503 states.
+- Live PostgreSQL 18 cluster and production deployment acceptance remain
+  separate from local SQLite, Go, and panel fixture checks.
 
 ## Enterprise extension routes
 

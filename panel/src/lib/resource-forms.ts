@@ -27,6 +27,7 @@ const KEY_ADVANCED_FIELDS = [
 	'sgl_key_config',
 	'databricks_key_config',
 	'cloudflare_key_config',
+	'github_copilot_key_config',
 	'oauth_key_config',
 	'use_for_batch_api',
 	'use_anthropic_endpoints',
@@ -200,4 +201,30 @@ export function keyAdvancedForForm(key: JsonRecord): JsonRecord {
 		if (key[field] !== undefined) advanced[field] = key[field];
 	}
 	return advanced;
+}
+
+const VIRTUAL_KEY_OWNER_FIELDS = ['team_id', 'customer_id', 'business_unit_id'] as const;
+export interface VirtualKeyOwnerDraft {
+	type: typeof VIRTUAL_KEY_OWNER_FIELDS[number] | '';
+	id: string;
+}
+
+export function virtualKeyOwnerForForm(record: JsonRecord): VirtualKeyOwnerDraft {
+	const owners = VIRTUAL_KEY_OWNER_FIELDS.filter((field) => {
+		if (record[field] == null) return false;
+		if (typeof record[field] !== 'string') throw new Error(`Invalid ${field}`);
+		return (record[field] as string).trim() !== '';
+	});
+	if (owners.length > 1) throw new Error('Virtual key must have at most one owner');
+	const type = owners[0] ?? '';
+	return { type, id: type ? String(record[type]).trim() : '' };
+}
+
+export function virtualKeyOwnerForPayload(owner: VirtualKeyOwnerDraft, original: JsonRecord | null): JsonRecord {
+	const id = owner.id.trim();
+	if (owner.type && !id) throw new Error('Owner ID is required');
+	const previous = original ? virtualKeyOwnerForForm(original) : { type: '', id: '' };
+	if (owner.type === previous.type && (owner.type === '' || id === previous.id)) return {};
+	if (owner.type) return { [owner.type]: id };
+	return { team_id: null, customer_id: null, business_unit_id: null };
 }

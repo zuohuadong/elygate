@@ -4,6 +4,7 @@
 	import { withBasePath } from '../lib/base-path';
 	import { useTranslation } from '@svadmin/core/i18n';
 	import { displayError, prettyJson } from '../lib/forms';
+	import { confirmAction } from '../lib/confirm.svelte';
 	import { getListPayload, getTotal, isJsonRecord, requestJson, type JsonRecord } from '../lib/api';
 	import { formatPagination } from '../lib/display-format';
 	import { clampLogPage, costRecalculationConflict, formatLogCost, isCostRecalculationActive, isMissingCostRecalculation, logPageCount, waitForCostRecalculation, type CostRecalculationStatus } from '../lib/log-management';
@@ -227,7 +228,7 @@
 	}
 
 	async function recalculateCosts(): Promise<void> {
-		if (!window.confirm(i18n.t('elygate.confirmAction'))) return;
+		if (!(await confirmAction({ message: i18n.t('elygate.confirmAction'), variant: 'warning' }))) return;
 		error = ''; notice = '';
 		try { await monitorCostRecalculation(await startOrResumeCostRecalculation()); }
 		catch (cause) {
@@ -269,7 +270,7 @@
 	}
 
 	async function clearLogs(): Promise<void> {
-		if (selectedIds.length === 0 || !window.confirm(i18n.t('elygate.confirmClearLogs'))) return;
+		if (selectedIds.length === 0 || !(await confirmAction({ message: i18n.t('elygate.confirmClearLogs'), variant: 'danger' }))) return;
 		isMutating = true;
 		error = '';
 		try {

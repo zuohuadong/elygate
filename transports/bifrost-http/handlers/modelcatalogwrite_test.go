@@ -7,11 +7,12 @@ import (
 	"testing"
 
 	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
 )
 
 type catalogWriteTestManager struct {
-	ModelsManager
+	ProviderManager
 	writeErr error
 	entries  []ModelPricingAttributesEntry
 }
@@ -31,12 +32,12 @@ func TestModelCatalogWriteAuditOutcome(t *testing.T) {
 	}{
 		{"success", nil, 204, 1},
 		{"write rejected", cause, 500, 0},
-		{"committed refresh failed", &ModelCatalogRefreshError{Err: cause}, 500, 1},
-		{"wrapped committed refresh failed", fmt.Errorf("peer refresh: %w", &ModelCatalogRefreshError{Err: cause}), 500, 1},
+		{"committed refresh failed", &lib.SavedNotAppliedError{Err: cause}, 500, 1},
+		{"wrapped committed refresh failed", fmt.Errorf("peer refresh: %w", &lib.SavedNotAppliedError{Err: cause}), 500, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			manager := &catalogWriteTestManager{writeErr: tc.err}
-			handler := &ProviderHandler{modelsManager: manager}
+			handler := &ProviderHandler{manager: manager}
 			request := &fasthttp.RequestCtx{}
 			request.Request.SetBodyString(`[{"model":" gpt-test ","provider":" openai ","additional_attributes":{"__proto__":"retained","constructor":"","description":"private-description"}}]`)
 			handler.upsertModelCatalogEntries(request)
@@ -70,7 +71,7 @@ func TestModelCatalogWriteRejectsInvalidBatchBeforeMutation(t *testing.T) {
 			manager := &catalogWriteTestManager{}
 			request := &fasthttp.RequestCtx{}
 			request.Request.SetBodyString(body)
-			(&ProviderHandler{modelsManager: manager}).upsertModelCatalogEntries(request)
+			(&ProviderHandler{manager: manager}).upsertModelCatalogEntries(request)
 			if request.Response.StatusCode() != 400 || manager.entries != nil {
 				t.Fatalf("invalid batch reached mutation: status=%d entries=%#v", request.Response.StatusCode(), manager.entries)
 			}
@@ -83,14 +84,14 @@ func TestModelCatalogWriteRejectsInvalidBatchBeforeMutation(t *testing.T) {
 
 func TestModelCatalogRefreshErrorUnwrap(t *testing.T) {
 	cause := errors.New("refresh unavailable")
-	if !errors.Is(&ModelCatalogRefreshError{Err: cause}, cause) {
+	if !errors.Is(&lib.SavedNotAppliedError{Err: cause}, cause) {
 		t.Fatal("refresh error lost its underlying cause")
 	}
 }
 
 func BenchmarkModelCatalogWriteAudit(b *testing.B) {
 	manager := &catalogWriteTestManager{}
-	handler := &ProviderHandler{modelsManager: manager}
+	handler := &ProviderHandler{manager: manager}
 	request := &fasthttp.RequestCtx{}
 	request.Request.SetBodyString(`[{"model":"gpt-test","provider":"openai","additional_attributes":{"description":"model"}}]`)
 	b.ReportAllocs()
