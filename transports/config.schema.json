@@ -12181,6 +12181,34 @@
           "type": "string",
           "description": "Schema that holds the vector tables; defaults to public when empty",
           "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,62}$"
+        },
+        "max_conns": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 256,
+          "description": "Maximum connections reserved for the pgvector pool (defaults to 8)"
+        },
+        "min_conns": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 256,
+          "description": "Minimum warm connections kept in the pgvector pool (defaults to 1)"
+        },
+        "max_conn_lifetime": {
+          "type": "string",
+          "description": "Maximum lifetime of a pooled pgvector connection (Go duration string, default 30m)"
+        },
+        "max_conn_idle_time": {
+          "type": "string",
+          "description": "Maximum idle time before a pooled pgvector connection is closed (Go duration string, default 5m)"
+        },
+        "connect_timeout": {
+          "type": "string",
+          "description": "Dial timeout when opening a pgvector connection (Go duration string, default 5s)"
+        },
+        "statement_timeout": {
+          "type": "string",
+          "description": "Per-query statement timeout enforced on pgvector connections (Go duration string, default 15s)"
         }
       },
       "required": [

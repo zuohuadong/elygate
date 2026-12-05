@@ -292,7 +292,15 @@ func VectorStoreConfigMatchesRuntime(desired, active *vectorstore.Config) bool {
 	if activeSchema == "" {
 		activeSchema = "bifrost_vectors"
 	}
-	return desiredSchema == activeSchema && desiredConfig.ConnectionString.Equals(&activeConfig.ConnectionString)
+	if desiredSchema != activeSchema || !desiredConfig.ConnectionString.Equals(&activeConfig.ConnectionString) {
+		return false
+	}
+	desiredPool, desiredPoolErr := desiredConfig.EffectivePoolSettings()
+	activePool, activePoolErr := activeConfig.EffectivePoolSettings()
+	if desiredPoolErr != nil || activePoolErr != nil {
+		return false
+	}
+	return desiredPool == activePool
 }
 
 func sqliteVectorConfigValue(config any) (vectorstore.SqliteConfig, bool) {

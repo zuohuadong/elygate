@@ -9,10 +9,21 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/maximhq/bifrost/core/schemas"
+)
+
+const (
+	defaultPgvectorMaxConns         int32 = 8
+	defaultPgvectorMinConns         int32 = 1
+	maxAllowedPgvectorConns         int32 = 256
+	defaultPgvectorMaxConnLifetime        = 30 * time.Minute
+	defaultPgvectorMaxConnIdleTime        = 5 * time.Minute
+	defaultPgvectorConnectTimeout         = 5 * time.Second
+	defaultPgvectorStatementTimeout       = 15 * time.Second
 )
 
 // PgvectorConfig configures a PostgreSQL database with the pgvector extension.
@@ -20,6 +31,12 @@ import (
 type PgvectorConfig struct {
 	ConnectionString schemas.SecretVar `json:"connection_string"`
 	Schema           string            `json:"schema,omitempty"`
+	MaxConns         int32             `json:"max_conns,omitempty"`
+	MinConns         int32             `json:"min_conns,omitempty"`
+	MaxConnLifetime  string            `json:"max_conn_lifetime,omitempty"`
+	MaxConnIdleTime  string            `json:"max_conn_idle_time,omitempty"`
+	ConnectTimeout   string            `json:"connect_timeout,omitempty"`
+	StatementTimeout string            `json:"statement_timeout,omitempty"`
 }
 
 // PgvectorStore keeps each logical namespace in an internally derived table.
@@ -31,6 +48,81 @@ type PgvectorStore struct {
 }
 
 var pgvectorIdentifier = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,62}$`)
+
+// PgvectorPoolSettings represents the resolved connection-pool and timeout isolation settings.
+type PgvectorPoolSettings struct {
+	MaxConns         int32
+	MinConns         int32
+	MaxConnLifetime  time.Duration
+	MaxConnIdleTime  time.Duration
+	ConnectTimeout   time.Duration
+	StatementTimeout time.Duration
+}
+
+// EffectivePoolSettings resolves configured pool bounds and timeouts with isolation defaults.
+func (c PgvectorConfig) EffectivePoolSettings() (PgvectorPoolSettings, error) {
+	if c.MaxConns < 0 || c.MaxConns > maxAllowedPgvectorConns {
+		return PgvectorPoolSettings{}, fmt.Errorf("pgvector max_conns must be between 0 and %d", maxAllowedPgvectorConns)
+	}
+	if c.MinConns < 0 {
+		return PgvectorPoolSettings{}, fmt.Errorf("pgvector min_conns must be non-negative")
+	}
+	maxConns := c.MaxConns
+	if maxConns == 0 {
+		maxConns = defaultPgvectorMaxConns
+	}
+	minConns := c.MinConns
+	if minConns > maxConns {
+		return PgvectorPoolSettings{}, fmt.Errorf("pgvector min_conns (%d) cannot exceed max_conns (%d)", minConns, maxConns)
+	}
+	if minConns == 0 {
+		minConns = min(defaultPgvectorMinConns, maxConns)
+	}
+
+	maxConnLifetime, err := parsePositivePgvectorDuration("max_conn_lifetime", c.MaxConnLifetime, defaultPgvectorMaxConnLifetime)
+	if err != nil {
+		return PgvectorPoolSettings{}, err
+	}
+	maxConnIdleTime, err := parsePositivePgvectorDuration("max_conn_idle_time", c.MaxConnIdleTime, defaultPgvectorMaxConnIdleTime)
+	if err != nil {
+		return PgvectorPoolSettings{}, err
+	}
+	connectTimeout, err := parsePositivePgvectorDuration("connect_timeout", c.ConnectTimeout, defaultPgvectorConnectTimeout)
+	if err != nil {
+		return PgvectorPoolSettings{}, err
+	}
+	statementTimeout, err := parsePositivePgvectorDuration("statement_timeout", c.StatementTimeout, defaultPgvectorStatementTimeout)
+	if err != nil {
+		return PgvectorPoolSettings{}, err
+	}
+	if statementTimeout < time.Millisecond {
+		return PgvectorPoolSettings{}, fmt.Errorf("pgvector statement_timeout must be at least 1ms")
+	}
+
+	return PgvectorPoolSettings{
+		MaxConns:         maxConns,
+		MinConns:         minConns,
+		MaxConnLifetime:  maxConnLifetime,
+		MaxConnIdleTime:  maxConnIdleTime,
+		ConnectTimeout:   connectTimeout,
+		StatementTimeout: statementTimeout,
+	}, nil
+}
+
+func parsePositivePgvectorDuration(field, raw string, fallback time.Duration) (time.Duration, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return fallback, nil
+	}
+	parsed, err := time.ParseDuration(trimmed)
+	if err != nil {
+		return 0, fmt.Errorf("pgvector %s must be a valid duration: %w", field, err)
+	}
+	if parsed <= 0 {
+		return 0, fmt.Errorf("pgvector %s must be greater than 0", field)
+	}
+	return parsed, nil
+}
 
 // ValidatePgvectorConfig validates persisted pgvector settings without opening a
 // database connection. Management APIs use this before saving restart-bound
@@ -50,7 +142,34 @@ func ValidatePgvectorConfig(config *PgvectorConfig, requireConnectionString bool
 	if !pgvectorIdentifier.MatchString(schema) {
 		return fmt.Errorf("pgvector schema must be a PostgreSQL identifier")
 	}
+	if _, err := config.EffectivePoolSettings(); err != nil {
+		return err
+	}
 	return nil
+}
+
+func buildPgvectorPoolConfig(config *PgvectorConfig, connectionString string) (*pgxpool.Config, error) {
+	settings, err := config.EffectivePoolSettings()
+	if err != nil {
+		return nil, err
+	}
+	poolConfig, err := pgxpool.ParseConfig(connectionString)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse pgvector connection_string: %w", err)
+	}
+	poolConfig.MaxConns = settings.MaxConns
+	poolConfig.MinConns = settings.MinConns
+	poolConfig.MaxConnLifetime = settings.MaxConnLifetime
+	poolConfig.MaxConnIdleTime = settings.MaxConnIdleTime
+	poolConfig.ConnConfig.ConnectTimeout = settings.ConnectTimeout
+	if poolConfig.ConnConfig.RuntimeParams == nil {
+		poolConfig.ConnConfig.RuntimeParams = map[string]string{}
+	}
+	poolConfig.ConnConfig.RuntimeParams["statement_timeout"] = strconv.FormatInt(settings.StatementTimeout.Milliseconds(), 10)
+	if _, exists := poolConfig.ConnConfig.RuntimeParams["application_name"]; !exists {
+		poolConfig.ConnConfig.RuntimeParams["application_name"] = "elygate-pgvector"
+	}
+	return poolConfig, nil
 }
 
 func newPgvectorStore(ctx context.Context, config *PgvectorConfig, _ schemas.Logger) (*PgvectorStore, error) {
@@ -66,7 +185,11 @@ func newPgvectorStore(ctx context.Context, config *PgvectorConfig, _ schemas.Log
 		schema = "bifrost_vectors"
 	}
 
-	pool, err := pgxpool.New(ctx, connectionString)
+	poolConfig, err := buildPgvectorPoolConfig(config, connectionString)
+	if err != nil {
+		return nil, err
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, poolConfig)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create pgvector connection pool: %w", err)
 	}

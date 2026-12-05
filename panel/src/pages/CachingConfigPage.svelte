@@ -41,7 +41,19 @@
 	let cacheKey = $state('');
 	let vectorStoreConnected = $state(false);
 	let vectorStore = $state.raw<VectorStoreConfigResponse | null>(null);
-	let vectorStoreForm = $state<VectorStoreDraft>({ enabled: false, type: 'pgvector', connectionString: '', schema: 'bifrost_vectors', path: '' });
+	let vectorStoreForm = $state<VectorStoreDraft>({
+		enabled: false,
+		type: 'pgvector',
+		connectionString: '',
+		schema: 'bifrost_vectors',
+		path: '',
+		maxConns: '',
+		minConns: '',
+		maxConnLifetime: '',
+		maxConnIdleTime: '',
+		connectTimeout: '',
+		statementTimeout: '',
+	});
 	let isSavingVectorStore = $state(false);
 	let isLoading = $state(true);
 	let isSaving = $state(false);
@@ -238,6 +250,12 @@
 				{#if vectorStoreForm.type === 'pgvector'}
 					<label>{i18n.t('elygate.pgvectorConnection')}<input type="password" autocomplete="new-password" bind:value={vectorStoreForm.connectionString} disabled={vectorStore ? !vectorStore.editable || isMutating : true} placeholder="postgres://…" /></label>
 					<label>{i18n.t('elygate.pgvectorSchema')}<input bind:value={vectorStoreForm.schema} disabled={vectorStore ? !vectorStore.editable || isMutating : true} /></label>
+					<label>{i18n.t('elygate.pgvectorMaxConns')}<input inputmode="numeric" bind:value={vectorStoreForm.maxConns} disabled={vectorStore ? !vectorStore.editable || isMutating : true} placeholder="8" /></label>
+					<label>{i18n.t('elygate.pgvectorMinConns')}<input inputmode="numeric" bind:value={vectorStoreForm.minConns} disabled={vectorStore ? !vectorStore.editable || isMutating : true} placeholder="1" /></label>
+					<label>{i18n.t('elygate.pgvectorConnectTimeout')}<input bind:value={vectorStoreForm.connectTimeout} disabled={vectorStore ? !vectorStore.editable || isMutating : true} placeholder="5s" /></label>
+					<label>{i18n.t('elygate.pgvectorStatementTimeout')}<input bind:value={vectorStoreForm.statementTimeout} disabled={vectorStore ? !vectorStore.editable || isMutating : true} placeholder="15s" /></label>
+					<label>{i18n.t('elygate.pgvectorMaxConnLifetime')}<input bind:value={vectorStoreForm.maxConnLifetime} disabled={vectorStore ? !vectorStore.editable || isMutating : true} placeholder="30m" /></label>
+					<label>{i18n.t('elygate.pgvectorMaxConnIdleTime')}<input bind:value={vectorStoreForm.maxConnIdleTime} disabled={vectorStore ? !vectorStore.editable || isMutating : true} placeholder="5m" /></label>
 				{:else}
 					<label>{i18n.t('elygate.sqliteVectorPath')}<input bind:value={vectorStoreForm.path} disabled={vectorStore ? !vectorStore.editable || isMutating : true} placeholder="/app/data/elygate.db" /></label>
 				{/if}

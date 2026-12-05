@@ -28,6 +28,55 @@ func TestPgvectorConfig_UnmarshalAndRequiresVectors(t *testing.T) {
 	require.True(t, (&PgvectorStore{}).RequiresVectors())
 }
 
+func TestPgvectorPoolIsolationValidationAndDefaults(t *testing.T) {
+	baseDSN := *schemas.NewSecretVar("postgres://bifrost:secret@db.internal:5432/bifrost")
+
+	t.Run("applies conservative defaults", func(t *testing.T) {
+		cfg := &PgvectorConfig{ConnectionString: baseDSN}
+		require.NoError(t, ValidatePgvectorConfig(cfg, true))
+		poolCfg, err := buildPgvectorPoolConfig(cfg, baseDSN.GetValue())
+		require.NoError(t, err)
+		require.EqualValues(t, defaultPgvectorMaxConns, poolCfg.MaxConns)
+		require.EqualValues(t, defaultPgvectorMinConns, poolCfg.MinConns)
+		require.Equal(t, defaultPgvectorMaxConnLifetime, poolCfg.MaxConnLifetime)
+		require.Equal(t, defaultPgvectorMaxConnIdleTime, poolCfg.MaxConnIdleTime)
+		require.Equal(t, defaultPgvectorConnectTimeout, poolCfg.ConnConfig.ConnectTimeout)
+		require.Equal(t, "15000", poolCfg.ConnConfig.RuntimeParams["statement_timeout"])
+		require.Equal(t, "elygate-pgvector", poolCfg.ConnConfig.RuntimeParams["application_name"])
+	})
+
+	t.Run("respects explicit pool and timeout overrides", func(t *testing.T) {
+		cfg := &PgvectorConfig{
+			ConnectionString: baseDSN,
+			MaxConns:         20,
+			MinConns:         4,
+			MaxConnLifetime:  "45m",
+			MaxConnIdleTime:  "10m",
+			ConnectTimeout:   "3s",
+			StatementTimeout: "8500ms",
+		}
+		require.NoError(t, ValidatePgvectorConfig(cfg, true))
+		poolCfg, err := buildPgvectorPoolConfig(cfg, baseDSN.GetValue())
+		require.NoError(t, err)
+		require.EqualValues(t, 20, poolCfg.MaxConns)
+		require.EqualValues(t, 4, poolCfg.MinConns)
+		require.Equal(t, 45*time.Minute, poolCfg.MaxConnLifetime)
+		require.Equal(t, 10*time.Minute, poolCfg.MaxConnIdleTime)
+		require.Equal(t, 3*time.Second, poolCfg.ConnConfig.ConnectTimeout)
+		require.Equal(t, "8500", poolCfg.ConnConfig.RuntimeParams["statement_timeout"])
+	})
+
+	t.Run("rejects invalid pool and timeout bounds", func(t *testing.T) {
+		require.ErrorContains(t, ValidatePgvectorConfig(&PgvectorConfig{ConnectionString: baseDSN, MaxConns: -1}, true), "max_conns")
+		require.ErrorContains(t, ValidatePgvectorConfig(&PgvectorConfig{ConnectionString: baseDSN, MaxConns: 500}, true), "max_conns")
+		require.ErrorContains(t, ValidatePgvectorConfig(&PgvectorConfig{ConnectionString: baseDSN, MinConns: -1}, true), "min_conns")
+		require.ErrorContains(t, ValidatePgvectorConfig(&PgvectorConfig{ConnectionString: baseDSN, MaxConns: 2, MinConns: 4}, true), "cannot exceed")
+		require.ErrorContains(t, ValidatePgvectorConfig(&PgvectorConfig{ConnectionString: baseDSN, ConnectTimeout: "bad"}, true), "connect_timeout")
+		require.ErrorContains(t, ValidatePgvectorConfig(&PgvectorConfig{ConnectionString: baseDSN, ConnectTimeout: "0s"}, true), "connect_timeout")
+		require.ErrorContains(t, ValidatePgvectorConfig(&PgvectorConfig{ConnectionString: baseDSN, StatementTimeout: "500us"}, true), "statement_timeout")
+	})
+}
+
 func TestPgvectorNamespaceTable_IsStableAndInjectionSafe(t *testing.T) {
 	tableA, err := pgvectorNamespaceTable("semantic-cache/user:42")
 	require.NoError(t, err)

@@ -56,3 +56,49 @@ func TestResolveVectorStoreConfigDefaultsToConfigDatabase(t *testing.T) {
 		require.Equal(t, explicit, desired)
 	})
 }
+
+func TestVectorStoreConfigMatchesRuntime_PgvectorPoolIsolation(t *testing.T) {
+	dsn := *newTestSecret("postgres://user:pass@db/elygate")
+	base := &vectorstore.Config{
+		Enabled: true,
+		Type:    vectorstore.VectorStoreTypePgvector,
+		Config:  vectorstore.PgvectorConfig{ConnectionString: dsn, Schema: "bifrost_vectors"},
+	}
+	withExplicitDefaults := &vectorstore.Config{
+		Enabled: true,
+		Type:    vectorstore.VectorStoreTypePgvector,
+		Config: vectorstore.PgvectorConfig{
+			ConnectionString: dsn,
+			Schema:           "bifrost_vectors",
+			MaxConns:         8,
+			MinConns:         1,
+			MaxConnLifetime:  "30m",
+			MaxConnIdleTime:  "5m",
+			ConnectTimeout:   "5s",
+			StatementTimeout: "15s",
+		},
+	}
+	require.True(t, VectorStoreConfigMatchesRuntime(withExplicitDefaults, base))
+
+	changedPool := &vectorstore.Config{
+		Enabled: true,
+		Type:    vectorstore.VectorStoreTypePgvector,
+		Config: vectorstore.PgvectorConfig{
+			ConnectionString: dsn,
+			Schema:           "bifrost_vectors",
+			MaxConns:         16,
+		},
+	}
+	require.False(t, VectorStoreConfigMatchesRuntime(changedPool, base))
+
+	changedTimeout := &vectorstore.Config{
+		Enabled: true,
+		Type:    vectorstore.VectorStoreTypePgvector,
+		Config: vectorstore.PgvectorConfig{
+			ConnectionString: dsn,
+			Schema:           "bifrost_vectors",
+			StatementTimeout: "30s",
+		},
+	}
+	require.False(t, VectorStoreConfigMatchesRuntime(changedTimeout, base))
+}

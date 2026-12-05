@@ -50,6 +50,7 @@ import (
 	"github.com/maximhq/bifrost/framework/oauth2"
 	"github.com/maximhq/bifrost/framework/objectstore"
 	"github.com/maximhq/bifrost/framework/openapimcp"
+	"github.com/maximhq/bifrost/framework/pgcache"
 	plugins "github.com/maximhq/bifrost/framework/plugins"
 	"github.com/maximhq/bifrost/framework/vectorstore"
 	"github.com/maximhq/bifrost/plugins/compat"
@@ -915,6 +916,9 @@ type Config struct {
 	// routing's warm coordination, poll leases and transport-level protocol state.
 	// AttachLiveStore creates them on the live store.
 	SharedTables *SharedTables
+	// SharedCache provides PostgreSQL-native UNLOGGED TABLE + LISTEN/NOTIFY cross-node caching
+	// (with SQLite/in-memory fallback when backed by SQLite).
+	SharedCache *pgcache.Store
 
 	// Process-wide feature flag store. Flags are code-declared via
 	// featureflags.Register; this struct holds the effective state with
@@ -1480,6 +1484,17 @@ func LoadConfig(ctx context.Context, configDirPath string, options ...ConfigLoad
 		return nil, err
 	}
 	config.MCPSharedDiscoveryStore = sharedDiscoveries
+	if config.ConfigStore != nil && config.ConfigStore.DB() != nil {
+		sharedCache, err := pgcache.New(ctx, config.ConfigStore.DB(),
+			pgcache.WithLiveStore(config.LiveStore, "shared_cache_l1"),
+			pgcache.WithLogger(logger),
+		)
+		if err != nil {
+			logger.Warn("failed to initialize pgcache shared cache (continuing without shared cache): %v", err)
+		} else {
+			config.SharedCache = sharedCache
+		}
+	}
 	return config, nil
 }
 
@@ -9319,11 +9334,24 @@ func (c *Config) GetSharedTables() *SharedTables {
 	return c.SharedTables
 }
 
+// GetSharedCache returns the PostgreSQL-backed cross-node shared cache if initialized.
+func (c *Config) GetSharedCache() *pgcache.Store {
+	if c == nil {
+		return nil
+	}
+	return c.SharedCache
+}
+
 // Close gracefully shuts down all background components associated with the Config.
 // This includes ModelCatalog sync worker, OAuthTokenRefreshWorker, the live store sweep,
-// ConfigStore, LogsStore, and VectorStore. It should be called when the Config is
+// SharedCache, ConfigStore, LogsStore, and VectorStore. It should be called when the Config is
 // no longer needed to prevent goroutine leaks.
 func (c *Config) Close(ctx context.Context) {
+	if c.SharedCache != nil {
+		if err := c.SharedCache.Close(); err != nil {
+			logger.Warn("failed to close shared cache: %v", err)
+		}
+	}
 	if c.ModelCatalog != nil {
 		c.ModelCatalog.Cleanup()
 	}

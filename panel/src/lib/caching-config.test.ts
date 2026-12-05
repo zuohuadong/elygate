@@ -89,6 +89,53 @@ describe('caching plugin mutations', () => {
 			config: { path: '/app/data/elygate.db' },
 		});
 	});
+	test('round-trips pgvector pool isolation settings and omits blank overrides', () => {
+		const previous = {
+			enabled: true,
+			type: 'pgvector' as const,
+			supported: true,
+			config: {
+				connection_string: { value: '<REDACTED>' },
+				schema: 'bifrost_vectors',
+				max_conns: 12,
+				min_conns: 2,
+				connect_timeout: '3s',
+				statement_timeout: '10s',
+				max_conn_lifetime: '20m',
+				max_conn_idle_time: '4m',
+			},
+			runtime_connected: true,
+			restart_required: false,
+			editable: true,
+			managed_by: 'database' as const,
+		};
+		const draft = vectorStoreDraft(previous);
+		expect(draft.maxConns).toBe('12');
+		expect(draft.minConns).toBe('2');
+		expect(draft.statementTimeout).toBe('10s');
+		expect(vectorStorePayload(draft, previous)).toEqual({
+			enabled: true,
+			type: 'pgvector',
+			config: {
+				connection_string: { value: '<REDACTED>' },
+				schema: 'bifrost_vectors',
+				max_conns: 12,
+				min_conns: 2,
+				connect_timeout: '3s',
+				statement_timeout: '10s',
+				max_conn_lifetime: '20m',
+				max_conn_idle_time: '4m',
+			},
+		});
+		expect(vectorStorePayload({ ...draft, maxConns: '', minConns: '', statementTimeout: '' }, previous).config).toEqual({
+			connection_string: { value: '<REDACTED>' },
+			schema: 'bifrost_vectors',
+			connect_timeout: '3s',
+			max_conn_lifetime: '20m',
+			max_conn_idle_time: '4m',
+		});
+	});
+
 	test('disables a broken plugin without validating the editor draft', () => {
 		const storedConfig = { ttl: -1, threshold: 2 };
 		let draftBuilt = false;

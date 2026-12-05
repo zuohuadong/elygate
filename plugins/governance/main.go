@@ -16,11 +16,13 @@ import (
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
+	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/grant"
 	"github.com/maximhq/bifrost/framework/jobaccounting"
 	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/mcpcatalog"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
+	"github.com/maximhq/bifrost/framework/pgcache"
 )
 
 // PluginName is the name of the governance plugin
@@ -88,6 +90,13 @@ type Config struct {
 	// them exact. Usage counted around a reset compares the request's start at this precision, so
 	// live counters and the logs put a request on the same side of the reset.
 	LogTimestampPrecision time.Duration `json:"-"`
+	// EnableBaselineSync enables cross-node budget and rate-limit baseline synchronization via
+	// PostgreSQL UNLOGGED TABLE + LISTEN/NOTIFY. Nil auto-enables on PostgreSQL backends.
+	EnableBaselineSync *bool `json:"enable_baseline_sync,omitempty"`
+	// Optional overrides used by tests and runtime wiring for baseline synchronization.
+	BaselineSyncInterval time.Duration    `json:"-"`
+	BaselineSyncChannel  string           `json:"-"`
+	BaselineNotifier     pgcache.Notifier `json:"-"`
 }
 
 type BaseGovernancePlugin interface {
@@ -157,6 +166,8 @@ type GovernancePlugin struct {
 	disableAutoToolInject *bool
 
 	objectOwnershipEnforcedFn func() bool
+
+	baselineSyncer *PGBaselineSyncer
 
 	mcpKillSwitches mcpKillSwitchCache
 }
@@ -265,7 +276,48 @@ func Init(
 
 		objectOwnershipEnforcedFn: objectOwnershipEnforcedFn,
 	}
+
+	if shouldEnableBaselineSync(config, configStore) {
+		var syncOpts BaselineSyncOptions
+		if config != nil {
+			syncOpts.Interval = config.BaselineSyncInterval
+			syncOpts.Channel = config.BaselineSyncChannel
+			syncOpts.Notifier = config.BaselineNotifier
+		}
+		syncer, syncErr := NewPGBaselineSyncer(ctx, governanceStore, configStore.DB(), logger, syncOpts)
+		if syncErr != nil {
+			logger.Warn("failed to initialize PG governance baseline syncer (continuing node-local): %v", syncErr)
+		} else {
+			plugin.baselineSyncer = syncer
+			prevBudgetsReset := governanceStore.getBudgetsResetHook()
+			prevRateLimitsReset := governanceStore.getRateLimitsResetHook()
+			governanceStore.SetResetHooks(
+				func(budgets []*configstoreTables.TableBudget) {
+					if prevBudgetsReset != nil {
+						prevBudgetsReset(budgets)
+					}
+					syncer.PushResetBudgets(plugin.ctx, budgets)
+				},
+				func(rateLimits []*configstoreTables.TableRateLimit) {
+					if prevRateLimitsReset != nil {
+						prevRateLimitsReset(rateLimits)
+					}
+					syncer.PushResetRateLimits(plugin.ctx, rateLimits)
+				},
+			)
+		}
+	}
 	return plugin, nil
+}
+
+func shouldEnableBaselineSync(config *Config, configStore configstore.ConfigStore) bool {
+	if configStore == nil || configStore.DB() == nil {
+		return false
+	}
+	if config != nil && config.EnableBaselineSync != nil {
+		return *config.EnableBaselineSync
+	}
+	return configStore.DB().Dialector.Name() == "postgres"
 }
 
 // InitFromStore initializes and returns a governance plugin instance with a custom store.
@@ -388,6 +440,9 @@ func (p *GovernancePlugin) StartResetWorkers(ctx context.Context) {
 			}
 		}
 		p.tracker.startWorkers(p.ctx)
+		if p.baselineSyncer != nil {
+			p.baselineSyncer.Start(p.ctx)
+		}
 	})
 }
 
@@ -1642,6 +1697,11 @@ func (p *GovernancePlugin) Cleanup() error {
 			p.cancelFunc()
 		}
 		p.wg.Wait() // Wait for all background workers to complete
+		if p.baselineSyncer != nil {
+			if err := p.baselineSyncer.Close(); err != nil {
+				p.logger.Warn("governance baseline syncer shutdown flush failed: %v", err)
+			}
+		}
 		if err := p.tracker.Cleanup(); err != nil {
 			cleanupErr = err
 		}
