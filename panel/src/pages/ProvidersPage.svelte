@@ -10,6 +10,7 @@
 		hasOpenAIBaseURLVersionConflict,
 		isMissingProviderKeyError,
 		keyAdvancedForForm,
+		networkConfigForForm,
 		providerMaxRetriesForPayload,
 		providerKeyModelAccess,
 		providerKeyModelsForPayload,
@@ -18,6 +19,15 @@
 		unsupportedProviderConfigFields,
 		type ProviderConfigSection,
 	} from '../lib/resource-forms';
+	import {
+		applyHeaderPresetToNetworkJson,
+		clearHeaderPresetFromNetworkJson,
+		detectHeaderPreset,
+		FALLBACK_HEADER_PRESETS,
+		normalizeHeaderPresetsResponse,
+		type HeaderDisguisePreset,
+		type HeaderPresetDetection,
+	} from '../lib/header-presets';
 
 	type Modal = 'create' | 'edit' | 'keys' | null;
 	interface Props { resourceName: string; }
@@ -91,15 +101,46 @@
 	}
 
 	function networkFormValues(provider: JsonRecord): { network: string; maxRetries: string } {
-		const network = { ...((provider.network_config as JsonRecord | undefined) ?? {}) };
-		const maxRetries = typeof network.max_retries === 'number' && network.max_retries > 0 ? String(network.max_retries) : '';
-		delete network.max_retries;
+		const { network, maxRetries } = networkConfigForForm(provider.network_config);
 		return { network: prettyJson(network), maxRetries };
+	}
+
+	function tryReadNetworkExtraHeaders(networkJson: string): unknown {
+		const trimmed = networkJson.trim();
+		if (!trimmed) return undefined;
+		try {
+			const parsed = JSON.parse(trimmed) as unknown;
+			if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+			return (parsed as JsonRecord).extra_headers;
+		} catch {
+			return undefined;
+		}
+	}
+
+	function detectionBadgeLabel(detection: HeaderPresetDetection): string {
+		if (detection.presetName) {
+			return detection.exactValueMatch
+				? detection.presetName
+				: `${detection.presetName} (${i18n.t('elygate.headerDisguiseSuffix')})`;
+		}
+		if (detection.managedHeaderNames.length > 0) {
+			return `${i18n.t('elygate.headerDisguiseSuffix')} (${detection.managedHeaderNames.length})`;
+		}
+		if (detection.headerNames.length > 0) {
+			return i18n.t('elygate.customHeadersCount').replace('{count}', String(detection.headerNames.length));
+		}
+		return '—';
+	}
+
+	function providerHeaderDetection(provider: JsonRecord): HeaderPresetDetection {
+		const nc = provider.network_config as JsonRecord | undefined;
+		return detectHeaderPreset(nc?.extra_headers, headerPresets);
 	}
 
 	let { resourceName }: Props = $props();
 	const i18n = useTranslation();
 	let providers = $state.raw<JsonRecord[]>([]);
+	let headerPresets = $state.raw<HeaderDisguisePreset[]>(FALLBACK_HEADER_PRESETS);
 	let keys = $state.raw<JsonRecord[]>([]);
 	let modal = $state<Modal>(null);
 	let selectedProvider = $state('');
@@ -116,11 +157,13 @@
 	let notice = $state('');
 	let warning = $state('');
 	let modalError = $state('');
+	let presetNotice = $state('');
 	let networkInvalid = $state(false);
 	let networkField = $state<HTMLTextAreaElement | null>(null);
 	let providerLoadGeneration = 0;
 	let keyLoadGeneration = 0;
 	const providerKeysPage = $derived(resourceName === 'provider-keys');
+	const modalHeaderDetection = $derived(detectHeaderPreset(tryReadNetworkExtraHeaders(providerForm.network), headerPresets));
 	function text(zh: string, en: string): string { return i18n.locale === 'zh-CN' ? zh : en; }
 
 	function hasActiveMutation(): boolean {
@@ -169,6 +212,7 @@
 		notice = '';
 		error = '';
 		modalError = '';
+		presetNotice = '';
 		networkInvalid = false;
 		warning = '';
 		modal = 'create';
@@ -192,9 +236,36 @@
 		notice = '';
 		error = '';
 		modalError = '';
+		presetNotice = '';
 		networkInvalid = false;
 		warning = '';
 		modal = 'edit';
+	}
+
+	function applyDisguisePreset(preset: HeaderDisguisePreset): void {
+		modalError = '';
+		networkInvalid = false;
+		try {
+			providerForm.network = applyHeaderPresetToNetworkJson(providerForm.network, preset, headerPresets);
+			presetNotice = i18n.t('elygate.headerDisguiseApplied').replace('{name}', preset.name);
+		} catch {
+			networkInvalid = true;
+			modalError = i18n.t('elygate.invalidJson').replace('{field}', i18n.t('elygate.networkConfig'));
+			void networkField?.focus();
+		}
+	}
+
+	function clearDisguisePreset(): void {
+		modalError = '';
+		networkInvalid = false;
+		try {
+			providerForm.network = clearHeaderPresetFromNetworkJson(providerForm.network, headerPresets);
+			presetNotice = i18n.t('elygate.headerDisguiseCleared');
+		} catch {
+			networkInvalid = true;
+			modalError = i18n.t('elygate.invalidJson').replace('{field}', i18n.t('elygate.networkConfig'));
+			void networkField?.focus();
+		}
 	}
 
 	function assertSupportedFields(section: ProviderConfigSection, value: JsonRecord, label: string): void {
@@ -428,8 +499,17 @@
 	function submitProvider(event: SubmitEvent): void { event.preventDefault(); void saveProvider(); }
 	function submitKey(event: SubmitEvent): void { event.preventDefault(); void saveKey(); }
 
+	async function loadHeaderPresets(): Promise<void> {
+		try {
+			const payload = await requestJson<unknown>('/api/header-presets');
+			headerPresets = normalizeHeaderPresetsResponse(payload);
+		} catch {
+			// Fall back silently to built-in presets if endpoint is unavailable.
+		}
+	}
+
 	async function initialize(): Promise<void> {
-		await loadProviders();
+		await Promise.all([loadProviders(), loadHeaderPresets()]);
 		if (providerKeysPage && providers.length > 0) await selectProvider(stringValue(providers[0], 'name'));
 	}
 
@@ -457,11 +537,12 @@
 		{@render keyWorkspace()}
 	{:else}
 		<div class="table-wrap" aria-busy={isLoading}>
-			<table><thead><tr><th>{i18n.t('elygate.providerName')}</th><th>{i18n.t('elygate.status')}</th><th>{i18n.t('elygate.baseUrl')}</th><th>{i18n.t('elygate.actions')}</th></tr></thead>
+			<table><thead><tr><th>{i18n.t('elygate.providerName')}</th><th>{i18n.t('elygate.status')}</th><th>{i18n.t('elygate.baseUrl')}</th><th>{i18n.t('elygate.headerDisguiseColumn')}</th><th>{i18n.t('elygate.actions')}</th></tr></thead>
 			<tbody>
 			{#each providers as provider (stringValue(provider, 'name'))}
-					<tr><td><strong>{stringValue(provider, 'name')}</strong></td><td title={stringValue(provider, 'description')}>{providerStatusLabel(stringValue(provider, 'provider_status'))}</td><td>{stringValue((provider.network_config as JsonRecord | undefined) ?? {}, 'base_url') || '—'}</td><td class="actions"><button type="button" disabled={hasActiveMutation()} onclick={() => openEdit(provider)}>{i18n.t('elygate.edit')}</button><button type="button" disabled={hasActiveMutation()} onclick={() => void openKeys(provider)}>{i18n.t('elygate.manageKeys')}</button><button class="danger" type="button" disabled={hasActiveMutation()} onclick={() => void removeProvider(provider)}>{i18n.t('elygate.delete')}</button></td></tr>
-			{:else}<tr><td colspan="4" class="empty">{i18n.t('elygate.noResults')}</td></tr>{/each}
+				{@const detection = providerHeaderDetection(provider)}
+					<tr><td><strong>{stringValue(provider, 'name')}</strong></td><td title={stringValue(provider, 'description')}>{providerStatusLabel(stringValue(provider, 'provider_status'))}</td><td>{stringValue((provider.network_config as JsonRecord | undefined) ?? {}, 'base_url') || '—'}</td><td title={detection.headerNames.join(', ')}><span class="disguise-badge" class:active={detection.presetId !== null || detection.managedHeaderNames.length > 0}>{detectionBadgeLabel(detection)}</span></td><td class="actions"><button type="button" disabled={hasActiveMutation()} onclick={() => openEdit(provider)}>{i18n.t('elygate.edit')}</button><button type="button" disabled={hasActiveMutation()} onclick={() => void openKeys(provider)}>{i18n.t('elygate.manageKeys')}</button><button class="danger" type="button" disabled={hasActiveMutation()} onclick={() => void removeProvider(provider)}>{i18n.t('elygate.delete')}</button></td></tr>
+			{:else}<tr><td colspan="5" class="empty">{i18n.t('elygate.noResults')}</td></tr>{/each}
 			</tbody></table>
 		</div>
 	{/if}
@@ -472,7 +553,30 @@
 		<form onsubmit={submitProvider}><div class="form-hint" role="note">{i18n.t('elygate.apiKeySeparateHint')}</div>{#if modalError && !networkInvalid}<div class="notice error" role="alert">{modalError}</div>{/if}<label>{i18n.t('elygate.providerName')}<input bind:value={providerForm.name} required disabled={modal === 'edit' || hasActiveMutation()} /><small>{i18n.t('elygate.providerNameHelp')}</small></label>
 			<div class="grid-two"><label>{i18n.t('elygate.concurrency')}<input type="number" min="1" bind:value={providerForm.concurrency} /></label><label>{i18n.t('elygate.bufferSize')}<input type="number" min="1" bind:value={providerForm.bufferSize} /></label></div>
 			<label>{i18n.t('elygate.maxRetries')}<input type="number" min="0" step="1" bind:value={providerForm.maxRetries} placeholder={i18n.t('elygate.unset')} /><small>{i18n.t('elygate.maxRetriesHint')}</small></label>
-				<label>{i18n.t('elygate.networkConfig')}<textarea class:invalid={networkInvalid} bind:this={networkField} bind:value={providerForm.network} rows="5"></textarea>{#if networkInvalid}<small class="field-error" role="alert">{modalError}</small>{:else}<small>{text('基础地址填在这里，例如 https://token.sensenova.cn（不要带 /v1，系统会自动补齐）；填写完整接口地址会导致请求路径重复。', 'Enter the base URL here, for example https://token.sensenova.cn (do not include /v1; it is appended automatically).')}</small>{/if}</label><label>{i18n.t('elygate.proxyConfig')}<textarea bind:value={providerForm.proxy} rows="3"></textarea></label>
+			<div class="disguise-box">
+				<div class="disguise-header">
+					<div>
+						<strong>{i18n.t('elygate.headerDisguise')}</strong>
+						<small>{i18n.t('elygate.headerDisguiseHint')}</small>
+					</div>
+					<button type="button" class="disguise-clear" disabled={hasActiveMutation()} onclick={clearDisguisePreset}>{i18n.t('elygate.clearHeaderDisguise')}</button>
+				</div>
+				<div class="disguise-presets">
+					{#each headerPresets as preset (preset.id)}
+						<button
+							type="button"
+							class="disguise-pill"
+							class:selected={modalHeaderDetection.presetId === preset.id || (modalHeaderDetection.presetId === 'codex' && preset.id === 'codex' && !modalHeaderDetection.exactValueMatch)}
+							title={i18n.locale === 'zh-CN' ? preset.description_zh : preset.description_en}
+							disabled={hasActiveMutation()}
+							onclick={() => applyDisguisePreset(preset)}
+						>{preset.name}</button>
+					{/each}
+				</div>
+				{#if presetNotice}<small class="disguise-notice" role="status">{presetNotice}</small>{/if}
+				{#if modalHeaderDetection.hasRedactedValues}<small class="disguise-redacted">{i18n.t('elygate.headerDisguiseRedactedHint')}</small>{/if}
+			</div>
+			<label>{i18n.t('elygate.networkConfig')}<textarea class:invalid={networkInvalid} bind:this={networkField} bind:value={providerForm.network} rows="5"></textarea>{#if networkInvalid}<small class="field-error" role="alert">{modalError}</small>{:else}<small>{text('基础地址填在这里，例如 https://token.sensenova.cn（不要带 /v1，系统会自动补齐）；填写完整接口地址会导致请求路径重复。', 'Enter the base URL here, for example https://token.sensenova.cn (do not include /v1; it is appended automatically).')}</small>{/if}</label><label>{i18n.t('elygate.proxyConfig')}<textarea bind:value={providerForm.proxy} rows="3"></textarea></label>
 				<label>{i18n.t('elygate.customConfig')}<textarea bind:value={providerForm.custom} rows="3"></textarea><small>{i18n.t('elygate.providerCustomHint')}</small></label><label>{i18n.t('elygate.openaiConfig')}<textarea bind:value={providerForm.openai} rows="2"></textarea><small>{i18n.t('elygate.providerOpenAIHint')}</small></label>
 			<div class="checks"><label><input type="checkbox" bind:checked={providerForm.sendBackRequest} /> {i18n.t('elygate.sendBackRawRequest')}</label><label><input type="checkbox" bind:checked={providerForm.sendBackResponse} /> {i18n.t('elygate.sendBackRawResponse')}</label><label><input type="checkbox" bind:checked={providerForm.storeRaw} /> {i18n.t('elygate.storeRawRequestResponse')}</label></div>
 			<footer><button type="button" disabled={hasActiveMutation()} onclick={() => { if (!hasActiveMutation()) modal = null; }}>{i18n.t('elygate.cancel')}</button><button class="primary" type="submit" disabled={hasActiveMutation()}>{i18n.t('elygate.save')}</button></footer>
@@ -527,6 +631,17 @@
 	.key-layout { display: grid; gap: 1rem; grid-template-columns: minmax(0, 1.5fr) minmax(280px, 1fr); }
 		.key-form { border: 1px solid var(--border); border-radius: .75rem; padding: 1rem; }
 		.provider-selector { background: var(--card); border: 1px solid var(--border); border-radius: .75rem; margin-bottom: 1rem; max-width: 360px; padding: .8rem; }
-		.provider-selector select { background: var(--background); border: 1px solid var(--border); border-radius: .5rem; color: var(--foreground); font: inherit; padding: .6rem .7rem; width: 100%; }
+	.provider-selector select { background: var(--background); border: 1px solid var(--border); border-radius: .5rem; color: var(--foreground); font: inherit; padding: .6rem .7rem; width: 100%; }
+	.disguise-badge { border-radius: 999px; color: var(--muted-foreground); display: inline-block; font-size: .78rem; padding: .15rem .5rem; }
+	.disguise-badge.active { background: color-mix(in oklch, var(--primary) 12%, transparent); color: var(--primary); font-weight: 600; }
+	.disguise-box { background: color-mix(in oklch, var(--muted) 65%, transparent); border: 1px solid var(--border); border-radius: .75rem; display: grid; gap: .55rem; padding: .75rem .85rem; }
+	.disguise-header { align-items: start; display: flex; gap: .75rem; justify-content: space-between; }
+	.disguise-header strong { display: block; font-size: .85rem; }
+	.disguise-presets { display: flex; flex-wrap: wrap; gap: .4rem; }
+	button.disguise-pill { background: var(--background); font-size: .8rem; padding: .35rem .65rem; }
+	button.disguise-pill.selected { background: color-mix(in oklch, var(--primary) 14%, transparent); border-color: var(--primary); color: var(--primary); }
+	button.disguise-clear { font-size: .78rem; padding: .35rem .6rem; }
+	.disguise-notice { color: var(--primary); font-weight: 500; }
+	.disguise-redacted { color: var(--warning, #b45309); }
 	@media (max-width: 800px) { .page-heading, .key-layout { display: flex; flex-direction: column; } .heading-actions { width: 100%; } .heading-actions button { flex: 1; } .grid-two { grid-template-columns: 1fr; } }
 </style>

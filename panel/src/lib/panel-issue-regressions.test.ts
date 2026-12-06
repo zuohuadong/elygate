@@ -718,4 +718,18 @@ describe('panel issue regressions', () => {
 		expect(docs).toContain('回调通知（Webhook）');
 		expect(settings).toContain("text('图标', 'Icon')");
 	});
+
+	test('providers and relay editors provide one-click client header disguise presets and strip extra_headers_secret_vars', async () => {
+		const providers = await Bun.file(new URL('../pages/ProvidersPage.svelte', import.meta.url)).text();
+		const relays = await Bun.file(new URL('../pages/RelayManagementPage.svelte', import.meta.url)).text();
+		expect(providers).toContain('networkConfigForForm');
+		expect(providers).toContain('/api/header-presets');
+		expect(providers).toContain('applyHeaderPresetToNetworkJson');
+		expect(providers).toContain('clearHeaderPresetFromNetworkJson');
+		expect(providers).toContain("i18n.t('elygate.headerDisguise')");
+		expect(relays).toContain('/api/header-presets');
+		expect(relays).toContain('applyHeaderPresetToHeadersJson');
+		expect(relays).toContain('clearHeaderPresetFromHeadersJson');
+		expect(relays).toContain("i18n.t('elygate.headerDisguise')");
+	});
 });

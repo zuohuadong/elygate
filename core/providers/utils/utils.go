@@ -1747,18 +1747,25 @@ func ExtractPassthroughProviderResponseHeadersFromHTTP(resp *http.Response) map[
 	return headers
 }
 
+func containsHeaderFold(headers []string, target string) bool {
+	for _, header := range headers {
+		if strings.EqualFold(header, target) {
+			return true
+		}
+	}
+	return false
+}
+
 // SetExtraHeaders sets additional headers from NetworkConfig to the fasthttp request.
 // This allows users to configure custom headers for their provider requests.
 // Header keys are canonicalized using textproto.CanonicalMIMEHeaderKey to avoid duplicates.
-// It accepts a list of headers (all canonicalized) to skip for security reasons.
+// It accepts a list of headers (matched case-insensitively) to skip for security reasons.
 // Headers are only set if they don't already exist on the request to avoid overwriting important headers.
 func SetExtraHeaders(ctx context.Context, req *fasthttp.Request, extraHeaders map[string]schemas.SecretVar, skipHeaders []string) {
 	for key, value := range extraHeaders {
 		canonicalKey := textproto.CanonicalMIMEHeaderKey(key)
-		if skipHeaders != nil {
-			if slices.Contains(skipHeaders, key) {
-				continue
-			}
+		if len(skipHeaders) > 0 && containsHeaderFold(skipHeaders, key) {
+			continue
 		}
 		// Only set the header if it doesn't already exist to avoid overwriting important headers
 		if len(req.Header.Peek(canonicalKey)) == 0 {
@@ -1768,7 +1775,7 @@ func SetExtraHeaders(ctx context.Context, req *fasthttp.Request, extraHeaders ma
 	// Give priority to extra headers in the context
 	if extraHeaders, ok := (ctx).Value(schemas.BifrostContextKeyExtraHeaders).(map[string][]string); ok {
 		for k, values := range filterHeaders(extraHeaders) {
-			if skipHeaders != nil && slices.Contains(skipHeaders, strings.ToLower(k)) {
+			if len(skipHeaders) > 0 && containsHeaderFold(skipHeaders, k) {
 				continue
 			}
 			for i, v := range values {
@@ -2904,15 +2911,13 @@ func marshalConvertedRequestBody(ctx context.Context, convertedBody RequestBodyW
 // SetExtraHeadersHTTP sets additional headers from NetworkConfig to the standard HTTP request.
 // This allows users to configure custom headers for their provider requests.
 // Header keys are canonicalized using textproto.CanonicalMIMEHeaderKey to avoid duplicates.
-// It accepts a list of headers (all canonicalized) to skip for security reasons.
+// It accepts a list of headers (matched case-insensitively) to skip for security reasons.
 // Headers are only set if they don't already exist on the request to avoid overwriting important headers.
 func SetExtraHeadersHTTP(ctx context.Context, req *http.Request, extraHeaders map[string]schemas.SecretVar, skipHeaders []string) {
 	for key, value := range extraHeaders {
 		canonicalKey := textproto.CanonicalMIMEHeaderKey(key)
-		if skipHeaders != nil {
-			if slices.Contains(skipHeaders, key) {
-				continue
-			}
+		if len(skipHeaders) > 0 && containsHeaderFold(skipHeaders, key) {
+			continue
 		}
 		// Only set the header if it doesn't already exist to avoid overwriting important headers
 		if req.Header.Get(canonicalKey) == "" {
@@ -2923,7 +2928,7 @@ func SetExtraHeadersHTTP(ctx context.Context, req *http.Request, extraHeaders ma
 	// Give priority to extra headers in the context
 	if extraHeaders, ok := (ctx).Value(schemas.BifrostContextKeyExtraHeaders).(map[string][]string); ok {
 		for k, values := range filterHeaders(extraHeaders) {
-			if skipHeaders != nil && slices.Contains(skipHeaders, strings.ToLower(k)) {
+			if len(skipHeaders) > 0 && containsHeaderFold(skipHeaders, k) {
 				continue
 			}
 			for i, v := range values {

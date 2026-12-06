@@ -4850,3 +4850,138 @@ func BenchmarkRootErrorMessage(b *testing.B) {
 		})
 	}
 }
+
+func TestSetExtraHeaders_ClientDisguisePresets(t *testing.T) {
+	cases := []struct {
+		name    string
+		headers map[string]string
+	}{
+		{
+			name: "codex cli",
+			headers: map[string]string{
+				"User-Agent": "codex_cli_rs/0.114.0 (Mac OS 15.3.0; arm64) xterm-256color",
+				"originator": "codex_cli_rs",
+			},
+		},
+		{
+			name: "zcode",
+			headers: map[string]string{
+				"User-Agent":          "ZCode/1.0.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Electron/34.0.0 Chrome/132.0.0.0 Safari/537.36",
+				"X-Title":             "Z Code@electron",
+				"X-ZCode-App-Version": "1.0.0",
+			},
+		},
+		{
+			name: "claude code",
+			headers: map[string]string{
+				"User-Agent":       "claude-cli/2.1.42 (external, cli)",
+				"x-app":            "cli",
+				"x-stainless-lang": "js",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run("fasthttp/"+tc.name, func(t *testing.T) {
+			received := make(http.Header)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				for k, v := range r.Header {
+					received[k] = append([]string(nil), v...)
+				}
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer srv.Close()
+
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			req := fasthttp.AcquireRequest()
+			resp := fasthttp.AcquireResponse()
+			defer fasthttp.ReleaseRequest(req)
+			defer fasthttp.ReleaseResponse(resp)
+
+			req.SetRequestURI(srv.URL)
+			req.Header.SetMethod(http.MethodPost)
+			SetExtraHeaders(ctx, req, schemas.NewSecretVarMap(tc.headers), nil)
+
+			client := &fasthttp.Client{NoDefaultUserAgentHeader: true}
+			if err := client.Do(req, resp); err != nil {
+				t.Fatalf("fasthttp client Do failed: %v", err)
+			}
+			for key, want := range tc.headers {
+				if got := received.Get(key); got != want {
+					t.Errorf("header %s = %q, want %q", key, got, want)
+				}
+			}
+		})
+
+		t.Run("nethttp/"+tc.name, func(t *testing.T) {
+			received := make(http.Header)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				for k, v := range r.Header {
+					received[k] = append([]string(nil), v...)
+				}
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer srv.Close()
+
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL, nil)
+			if err != nil {
+				t.Fatalf("NewRequestWithContext failed: %v", err)
+			}
+			SetExtraHeadersHTTP(ctx, req, schemas.NewSecretVarMap(tc.headers), nil)
+
+			resp, err := srv.Client().Do(req)
+			if err != nil {
+				t.Fatalf("http client Do failed: %v", err)
+			}
+			_ = resp.Body.Close()
+			for key, want := range tc.headers {
+				if got := received.Get(key); got != want {
+					t.Errorf("header %s = %q, want %q", key, got, want)
+				}
+			}
+		})
+	}
+
+	t.Run("skipHeaders is case-insensitive", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyExtraHeaders, map[string][]string{
+			"Anthropic-Beta": {"should-skip"},
+			"User-Agent":     {"codex_cli_rs/0.114.0"},
+		})
+
+		fastReq := fasthttp.AcquireRequest()
+		defer fasthttp.ReleaseRequest(fastReq)
+		SetExtraHeaders(ctx, fastReq, schemas.NewSecretVarMap(map[string]string{
+			"Anthropic-Beta": "from-config-skip",
+			"originator":     "codex_cli_rs",
+		}), []string{"anthropic-beta"})
+		if got := string(fastReq.Header.Peek("Anthropic-Beta")); got != "" {
+			t.Fatalf("expected fasthttp Anthropic-Beta to be skipped, got %q", got)
+		}
+		if got := string(fastReq.Header.Peek("Originator")); got != "codex_cli_rs" {
+			t.Fatalf("expected Originator to be set, got %q", got)
+		}
+		if got := string(fastReq.Header.Peek("User-Agent")); got != "codex_cli_rs/0.114.0" {
+			t.Fatalf("expected context User-Agent to be set, got %q", got)
+		}
+
+		httpReq, err := http.NewRequest(http.MethodPost, "https://example.test", nil)
+		if err != nil {
+			t.Fatalf("NewRequest failed: %v", err)
+		}
+		SetExtraHeadersHTTP(ctx, httpReq, schemas.NewSecretVarMap(map[string]string{
+			"Anthropic-Beta": "from-config-skip",
+			"originator":     "codex_cli_rs",
+		}), []string{"anthropic-beta"})
+		if got := httpReq.Header.Get("Anthropic-Beta"); got != "" {
+			t.Fatalf("expected net/http Anthropic-Beta to be skipped, got %q", got)
+		}
+		if got := httpReq.Header.Get("Originator"); got != "codex_cli_rs" {
+			t.Fatalf("expected net/http Originator to be set, got %q", got)
+		}
+		if got := httpReq.Header.Get("User-Agent"); got != "codex_cli_rs/0.114.0" {
+			t.Fatalf("expected net/http context User-Agent to be set, got %q", got)
+		}
+	})
+}

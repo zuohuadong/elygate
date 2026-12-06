@@ -6,6 +6,7 @@ import {
 	hasOpenAIBaseURLVersionConflict,
 	isMissingProviderKeyError,
 	keyAdvancedForForm,
+	networkConfigForForm,
 	providerKeyModelAccess,
 	providerKeyModelsForPayload,
 	providerKeyValueCanBeEmpty,
@@ -261,5 +262,23 @@ describe('Bifrost DataProvider', () => {
 			{ name: 'broken', provider_status: 'error' },
 		];
 		expect(unavailableVirtualKeyProviders(configs, providers)).toEqual(['broken', 'missing']);
+	});
+
+	test('strips response-only extra_headers_secret_vars and extracts max_retries when loading network config for edit', () => {
+		const result = networkConfigForForm({
+			base_url: 'https://api.example.com',
+			max_retries: 2,
+			extra_headers: { 'User-Agent': '<REDACTED>', originator: '<REDACTED>' },
+			extra_headers_secret_vars: {
+				'User-Agent': { value: '<REDACTED>', type: 'plain_text' },
+				originator: { value: '<REDACTED>', type: 'plain_text' },
+			},
+		});
+		expect(result.maxRetries).toBe('2');
+		expect(result.network).toEqual({
+			base_url: 'https://api.example.com',
+			extra_headers: { 'User-Agent': '<REDACTED>', originator: '<REDACTED>' },
+		});
+		expect(unsupportedProviderConfigFields('network', result.network)).toEqual([]);
 	});
 });

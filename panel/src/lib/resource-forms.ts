@@ -58,6 +58,15 @@ export function unsupportedProviderConfigFields(section: ProviderConfigSection, 
 	return Object.keys(value).filter((field) => !allowed.has(field)).sort();
 }
 
+export function networkConfigForForm(networkConfig: unknown): { network: JsonRecord; maxRetries: string } {
+	const network: JsonRecord = isRecord(networkConfig) ? { ...networkConfig } : {};
+	const maxRetries = typeof network.max_retries === 'number' && network.max_retries > 0 ? String(network.max_retries) : '';
+	delete network.max_retries;
+	// extra_headers_secret_vars is response-only metadata from the backend and rejected on PUT/POST.
+	delete network.extra_headers_secret_vars;
+	return { network, maxRetries };
+}
+
 export function hasOpenAIBaseURLVersionConflict(network: JsonRecord, custom: JsonRecord): boolean {
 	if (String(custom.base_provider_type ?? '').trim().toLowerCase() !== 'openai') return false;
 	if (typeof network.base_url !== 'string' || !network.base_url.trim()) return false;

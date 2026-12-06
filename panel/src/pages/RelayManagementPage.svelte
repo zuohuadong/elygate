@@ -21,6 +21,14 @@
 		emptyRelayRules, relayRuleMessage, relayRulesFromJson, relayRulesToJson,
 		RelayRuleError, type RelayRulesDraft,
 	} from '../lib/relay-rules';
+	import {
+		applyHeaderPresetToHeadersJson,
+		clearHeaderPresetFromHeadersJson,
+		detectHeaderPreset,
+		FALLBACK_HEADER_PRESETS,
+		normalizeHeaderPresetsResponse,
+		type HeaderDisguisePreset,
+	} from '../lib/header-presets';
 
 	interface Props { resourceName: string; }
 	let { resourceName: _resourceName }: Props = $props();
@@ -47,8 +55,11 @@
 	let isReading = $state(false);
 	let isPreviewing = $state(false);
 	let previewReturnToEditor = $state(false);
+	let headerPresets = $state.raw<HeaderDisguisePreset[]>(FALLBACK_HEADER_PRESETS);
+	let presetNotice = $state('');
 	const pageSize = 25;
 	const totalPages = $derived(Math.max(1, Math.ceil(total / pageSize)));
+	const modalHeaderDetection = $derived(detectHeaderPreset(tryReadRelayHeaders(draft.extraHeadersJson), headerPresets));
 
 	function text(zh: string, en: string): string { return i18n.locale === 'zh-CN' ? zh : en; }
 	function value(record: JsonRecord, key: string): string {
@@ -113,6 +124,37 @@
 		}
 	}
 
+	function tryReadRelayHeaders(headersJson: string): unknown {
+		const trimmed = headersJson.trim();
+		if (!trimmed) return undefined;
+		try {
+			const parsed = JSON.parse(trimmed) as unknown;
+			return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : undefined;
+		} catch {
+			return undefined;
+		}
+	}
+
+	function applyDisguisePreset(preset: HeaderDisguisePreset): void {
+		error = '';
+		try {
+			draft.extraHeadersJson = applyHeaderPresetToHeadersJson(draft.extraHeadersJson, preset, headerPresets);
+			presetNotice = i18n.t('elygate.headerDisguiseApplied').replace('{name}', preset.name);
+		} catch {
+			error = text('额外请求头必须是有效 JSON 对象。', 'Extra headers must be a valid JSON object.');
+		}
+	}
+
+	function clearDisguisePreset(): void {
+		error = '';
+		try {
+			draft.extraHeadersJson = clearHeaderPresetFromHeadersJson(draft.extraHeadersJson, headerPresets);
+			presetNotice = i18n.t('elygate.headerDisguiseCleared');
+		} catch {
+			error = text('额外请求头必须是有效 JSON 对象。', 'Extra headers must be a valid JSON object.');
+		}
+	}
+
 	function openCreate(): void {
 		if (isSaving) return;
 		modalOpener = document.activeElement;
@@ -124,6 +166,7 @@
 		rulesDraft = emptyRelayRules();
 		rulesIssue = null;
 		importOpen = false;
+		presetNotice = '';
 		error = '';
 		modal = 'editor';
 	}
@@ -145,6 +188,7 @@
 			rulesDraft = relayRulesFromJson(draft);
 			rulesIssue = null;
 			importOpen = false;
+			presetNotice = '';
 			modal = 'editor';
 		} catch (cause) {
 			if (sequence === editorSeq) error = displayError(cause, text('无法读取 Relay 配置。', 'Unable to read relay configuration.'));
@@ -255,8 +299,17 @@
 		} finally { isPreviewing = false; }
 	}
 
+	async function loadHeaderPresets(): Promise<void> {
+		try {
+			const payload = await requestJson<unknown>('/api/header-presets');
+			headerPresets = normalizeHeaderPresetsResponse(payload);
+		} catch {
+			// Fall back silently to built-in presets if endpoint is unavailable.
+		}
+	}
+
 	function switchPage(next: number): void { page = Math.max(1, Math.min(totalPages, next)); void load(); }
-	onMount(() => { void load(); return () => { loadSeq += 1; editorSeq += 1; }; });
+	onMount(() => { void load(); void loadHeaderPresets(); return () => { loadSeq += 1; editorSeq += 1; }; });
 </script>
 
 <ContentPageShell pageId="relay-endpoints" width="wide">
@@ -291,6 +344,28 @@
 				{#if draft.authType === 'aws_sigv4'}<label>{text('AWS 签名区域', 'AWS signing region')}<input bind:value={draft.awsRegion} placeholder="us-east-1" /></label>{/if}
 				{#if draft.authType !== 'none' && draft.authType !== 'aws_sigv4'}<label>{text('凭据值（留空保留已有脱敏值）', 'Credential value (empty keeps the redacted value)')}<input type="password" bind:value={draft.credentialValue} autocomplete="new-password" /></label>{/if}
 				{#if draft.authType !== 'none'}<details><summary>{text('凭据 JSON / 引用', 'Credential JSON / reference')}</summary><label>{text('完整凭据 JSON', 'Complete credential JSON')}<textarea rows="5" bind:value={draft.credentialJson} spellcheck="false"></textarea></label></details>{/if}
+				<div class="disguise-box">
+					<div class="disguise-header">
+						<div>
+							<strong>{i18n.t('elygate.headerDisguise')}</strong>
+							<small>{i18n.t('elygate.headerDisguiseHint')}</small>
+						</div>
+						<button type="button" class="disguise-clear" onclick={clearDisguisePreset}>{i18n.t('elygate.clearHeaderDisguise')}</button>
+					</div>
+					<div class="disguise-presets">
+						{#each headerPresets as preset (preset.id)}
+							<button
+								type="button"
+								class="disguise-pill"
+								class:selected={modalHeaderDetection.presetId === preset.id || (modalHeaderDetection.presetId === 'codex' && preset.id === 'codex' && !modalHeaderDetection.exactValueMatch)}
+								title={i18n.locale === 'zh-CN' ? preset.description_zh : preset.description_en}
+								onclick={() => applyDisguisePreset(preset)}
+							>{preset.name}</button>
+						{/each}
+					</div>
+					{#if presetNotice}<small class="disguise-notice" role="status">{presetNotice}</small>{/if}
+					{#if modalHeaderDetection.hasRedactedValues}<small class="disguise-redacted">{i18n.t('elygate.headerDisguiseRedactedHint')}</small>{/if}
+				</div>
 				<label>{text('额外请求头 JSON', 'Extra headers JSON')}<textarea rows="3" bind:value={draft.extraHeadersJson} spellcheck="false"></textarea></label>
 				<div class="checks"><label><input type="checkbox" bind:checked={draft.skipRouteCheck} />{text('未匹配路由时仍转发', 'Relay requests without a matching route')}</label><label><input type="checkbox" bind:checked={draft.ignoreUpstreamCost} />{text('忽略上游成本字段', 'Ignore upstream cost fields')}</label></div>
 				<div><Button variant="outline" type="button" disabled={isSaving} onclick={openImport}><FileInput size={16} aria-hidden="true" />{text('导入 OpenAPI', 'Import OpenAPI')}</Button></div>
@@ -344,5 +419,15 @@
 	.empty { color: var(--muted-foreground); text-align: center; } .pagination { justify-content: space-between; margin-top: 1rem; }
 	.modal { background: var(--card); color: var(--foreground); border: 1px solid var(--border); border-radius: 8px; margin: auto; max-height: 92dvh; overflow: auto; padding: 1.1rem; width: min(calc(100% - 2rem), 920px); } .modal::backdrop { background: rgb(0 0 0 / .5); } .modal > header { align-items: start; display: flex; gap: 1rem; justify-content: space-between; margin-bottom: 1rem; } .modal h2 { margin: 0; font-size: 1.15rem; } .modal header p { color: var(--muted-foreground); margin: .4rem 0 0; }
 	.modal form, .modal, fieldset { display: grid; gap: .85rem; } fieldset { border: 0; margin: 0; min-width: 0; padding: 0; } .checks { flex-wrap: wrap; } .checks label { display: flex; align-items: center; } .checks input { width: auto; } .grid-two { display: grid; gap: .75rem; grid-template-columns: repeat(2, minmax(0, 1fr)); } details { border-top: 1px solid var(--border); padding-top: .75rem; } summary { cursor: pointer; font-weight: 700; padding: .25rem 0; } .json-view { background: var(--muted); border-radius: 6px; margin: 0; max-height: 36vh; overflow: auto; overflow-wrap: anywhere; padding: .8rem; white-space: pre-wrap; } footer { justify-content: end; margin-top: .2rem; }
+	.disguise-box { background: color-mix(in oklch, var(--muted) 65%, transparent); border: 1px solid var(--border); border-radius: 8px; display: grid; gap: .5rem; padding: .7rem .8rem; }
+	.disguise-header { align-items: start; display: flex; gap: .75rem; justify-content: space-between; }
+	.disguise-header strong { display: block; font-size: .84rem; }
+	.disguise-header small { color: var(--muted-foreground); display: block; font-weight: 400; margin-top: .15rem; }
+	.disguise-presets { display: flex; flex-wrap: wrap; gap: .4rem; }
+	button.disguise-pill { background: var(--background); font-size: .78rem; min-height: 34px; padding: .35rem .65rem; }
+	button.disguise-pill.selected { background: color-mix(in oklch, var(--primary) 14%, transparent); border-color: var(--primary); color: var(--primary); }
+	button.disguise-clear { font-size: .76rem; min-height: 34px; padding: .35rem .6rem; }
+	.disguise-notice { color: var(--primary); font-weight: 500; }
+	.disguise-redacted { color: var(--warning, #b45309); }
 	@media (max-width: 760px) { .filters { align-items: stretch; flex-direction: column; } .heading-actions { width: 100%; } .grid-two { grid-template-columns: 1fr; } table { min-width: 860px; } .modal { max-height: 96dvh; padding: .85rem; } footer { flex-wrap: wrap; } footer button { flex: 1 1 auto; } }
 </style>
