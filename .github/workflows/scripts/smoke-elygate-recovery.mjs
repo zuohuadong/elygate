@@ -238,7 +238,16 @@ function apiClient(origin) {
 		} catch (error) {
 			throw new RecoveryFailure(`request error (${error?.name ?? 'Error'}) at ${path}`);
 		}
-		check(response.status === (options.status ?? 200), `unexpected HTTP status ${response.status} at ${path}`);
+		if (response.status !== (options.status ?? 200)) {
+			let detail = '';
+			if (response.status >= 500) {
+				try {
+					const payload = await response.json();
+					if (typeof payload?.error === 'string') detail = `: ${payload.error.slice(0, 240)}`;
+				} catch {}
+			}
+			throw new RecoveryFailure(`unexpected HTTP status ${response.status} at ${path}${detail}`);
+		}
 		const session = response.headers.get('set-cookie');
 		if (session) cookie = session.split(';')[0];
 		if (response.status === 204) return null;
