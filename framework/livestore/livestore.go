@@ -255,6 +255,7 @@ type Store struct {
 	frozen   atomic.Bool // set by LoadAll or LoadRecords; kind registration fails after it
 	loaded   atomic.Bool
 	db       *gorm.DB
+	dbFn     atomic.Pointer[func() *gorm.DB]
 	kinds    map[Kind]kindHandle
 	interned map[Kind]internedHandle
 	order    []Kind // collections in dependency order, referenced kinds first
@@ -400,11 +401,31 @@ func (s *Store) freeze() error {
 	return nil
 }
 
+// SetDBProvider registers a dynamic database getter so DB, Refresh, and
+// collection loaders follow pool rotations (such as PostgreSQL RefreshPool)
+// instead of holding a closed *gorm.DB snapshot from LoadAll.
+func (s *Store) SetDBProvider(fn func() *gorm.DB) {
+	if fn == nil {
+		s.dbFn.Store(nil)
+		return
+	}
+	s.dbFn.Store(&fn)
+}
+
+func (s *Store) currentDB() *gorm.DB {
+	if fnPtr := s.dbFn.Load(); fnPtr != nil && *fnPtr != nil {
+		if db := (*fnPtr)(); db != nil {
+			return db
+		}
+	}
+	return s.db
+}
+
 // DB is the database the store loaded from and refreshes read, nil before LoadAll and for a store
 // loaded from records. A caller that has to read rows the way a refresh will, before it runs, reads
 // them here.
 func (s *Store) DB() *gorm.DB {
-	return s.db
+	return s.currentDB()
 }
 
 // LoadAll fixes the registry and fills every collection from db. The kinds' rows are read
@@ -575,7 +596,7 @@ func (s *Store) Refresh(ctx context.Context, refs []Ref, opts ...RefreshOption) 
 			needsDB = true
 		}
 	}
-	if needsDB && s.db == nil {
+	if needsDB && s.currentDB() == nil {
 		return ErrNoDatabase
 	}
 	if cfg.errWithin {
@@ -588,7 +609,7 @@ func (s *Store) Refresh(ctx context.Context, refs []Ref, opts ...RefreshOption) 
 	}
 
 	reads, holders := s.removeFirst(ctx, refs)
-	if s.db == nil {
+	if s.currentDB() == nil {
 		holders = nil // a store loaded from records has no rows to re-read them from
 	}
 	if len(reads) == 0 && len(holders) == 0 {
@@ -600,7 +621,7 @@ func (s *Store) Refresh(ctx context.Context, refs []Ref, opts ...RefreshOption) 
 	missing, conflicts, err := s.refreshRetrying(ctx, reads, holders, cfg)
 	for err == nil && len(conflicts) > 0 {
 		more := conflictHolders(conflicts, append(slices.Clone(reads), holders...))
-		if len(more) == 0 || s.db == nil {
+		if len(more) == 0 || s.currentDB() == nil {
 			return conflicts[0]
 		}
 		holders = append(holders, more...)
@@ -752,10 +773,11 @@ func (s *Store) refreshLocked(ctx context.Context, refs, holders, locked []Ref, 
 		reads[r.Kind] = append(reads[r.Kind], r.ID)
 	}
 	var missing []Ref
+	db := s.currentDB()
 	for _, kind := range sortedKinds(reads) {
 		h := s.kinds[kind]
 		ids := dedupe(reads[kind])
-		found, err := h.loadByID(ctx, s.db, ids)
+		found, err := h.loadByID(ctx, db, ids)
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("livestore: refresh %s: %w", kind, err)
 		}
@@ -764,7 +786,7 @@ func (s *Store) refreshLocked(ctx context.Context, refs, holders, locked []Ref, 
 			if err := sleep(ctx, cfg.wait); err != nil {
 				return nil, nil, nil, err
 			}
-			more, err := h.loadByID(ctx, s.db, lost)
+			more, err := h.loadByID(ctx, db, lost)
 			if err != nil {
 				return nil, nil, nil, fmt.Errorf("livestore: refresh %s: %w", kind, err)
 			}
@@ -790,7 +812,7 @@ func (s *Store) refreshLocked(ctx context.Context, refs, holders, locked []Ref, 
 	}
 	for _, kind := range sortedKinds(held) {
 		ids := dedupe(held[kind])
-		found, err := s.kinds[kind].loadByID(ctx, s.db, ids)
+		found, err := s.kinds[kind].loadByID(ctx, db, ids)
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("livestore: refresh %s: %w", kind, err)
 		}
@@ -849,7 +871,8 @@ func (s *Store) RefreshKind(ctx context.Context, kind Kind) error {
 	if !s.loaded.Load() {
 		return ErrNotLoaded
 	}
-	if s.db == nil {
+	db := s.currentDB()
+	if db == nil {
 		return ErrNoDatabase
 	}
 	h, ok := s.kinds[kind]
@@ -863,7 +886,7 @@ func (s *Store) RefreshKind(ctx context.Context, kind Kind) error {
 	seen := make(map[string]struct{})
 	after := ""
 	for {
-		recs, next, err := h.loadPage(ctx, s.db, after, pageSize)
+		recs, next, err := h.loadPage(ctx, db, after, pageSize)
 		if err != nil {
 			return fmt.Errorf("livestore: refresh %s: %w", kind, err)
 		}
@@ -926,11 +949,12 @@ func (s *Store) expandChildren(ctx context.Context, p *plan) error {
 		}
 		slices.Sort(present)
 		slices.Sort(removed)
+		db := s.currentDB()
 		for _, l := range links {
 			childKind := l.child.kindName()
 			touched := false
-			if len(present) > 0 && s.db != nil {
-				found, err := l.byParent(ctx, s.db, present)
+			if len(present) > 0 && db != nil {
+				found, err := l.byParent(ctx, db, present)
 				if err != nil {
 					return fmt.Errorf("livestore: children of %s: %w", kind, err)
 				}
@@ -960,7 +984,7 @@ func (s *Store) expandChildren(ctx context.Context, p *plan) error {
 				}
 				if len(left) > 0 {
 					left = dedupe(left)
-					still, err := l.child.loadByID(ctx, s.db, left)
+					still, err := l.child.loadByID(ctx, db, left)
 					if err != nil {
 						return fmt.Errorf("livestore: children of %s: %w", kind, err)
 					}
@@ -986,8 +1010,8 @@ func (s *Store) expandChildren(ctx context.Context, p *plan) error {
 						touched = true
 					}
 				case SetNull:
-					if s.db != nil && len(ids) > 0 {
-						found, err := l.child.loadByID(ctx, s.db, ids)
+					if db != nil && len(ids) > 0 {
+						found, err := l.child.loadByID(ctx, db, ids)
 						if err != nil {
 							return fmt.Errorf("livestore: children of %s: %w", kind, err)
 						}

@@ -2556,3 +2556,78 @@ func TestShareIDsGivesRecordsTheNamedRecordsCopy(t *testing.T) {
 		t.Fatalf("an item naming no held owner keeps its ID, got %+v", it)
 	}
 }
+
+func TestSetDBProviderFollowsPoolRotation(t *testing.T) {
+	ctx := context.Background()
+	dbPath := t.TempDir() + "/livestore-pool-rotation.db"
+	db1, err := gorm.Open(sqlite.Open(dbPath), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Fatalf("open db1: %v", err)
+	}
+	if err := db1.AutoMigrate(&ownerRow{}); err != nil {
+		t.Fatalf("migrate db1: %v", err)
+	}
+	if err := db1.Create(&ownerRow{ID: "o1", Name: "initial"}).Error; err != nil {
+		t.Fatalf("seed db1: %v", err)
+	}
+
+	s := newStore()
+	owners, err := s.Register(Kind("owner"), nil, Loader[ownerRow]{
+		ID: func(r *ownerRow) string { return r.ID },
+		Page: func(ctx context.Context, db *gorm.DB, after string, limit int) ([]*ownerRow, string, error) {
+			var rows []*ownerRow
+			if err := db.WithContext(ctx).Where("id > ?", after).Order("id").Limit(limit).Find(&rows).Error; err != nil {
+				return nil, "", err
+			}
+			if len(rows) < limit {
+				return rows, "", nil
+			}
+			return rows, rows[len(rows)-1].ID, nil
+		},
+		ByID: func(ctx context.Context, db *gorm.DB, ids []string) ([]*ownerRow, error) {
+			var rows []*ownerRow
+			if err := db.WithContext(ctx).Where("id IN ?", ids).Find(&rows).Error; err != nil {
+				return nil, err
+			}
+			return rows, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	current := db1
+	s.SetDBProvider(func() *gorm.DB { return current })
+	if err := s.LoadAll(ctx, db1); err != nil {
+		t.Fatalf("LoadAll: %v", err)
+	}
+	t.Cleanup(s.Close)
+
+	db2, err := gorm.Open(sqlite.Open(dbPath), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Fatalf("open db2: %v", err)
+	}
+	t.Cleanup(func() {
+		if sqlDB, err := db2.DB(); err == nil {
+			_ = sqlDB.Close()
+		}
+	})
+	current = db2
+	if sqlDB1, err := db1.DB(); err != nil {
+		t.Fatalf("db1.DB: %v", err)
+	} else if err := sqlDB1.Close(); err != nil {
+		t.Fatalf("close db1: %v", err)
+	}
+
+	if s.DB() != db2 {
+		t.Fatal("DB() must return the rotated database handle")
+	}
+	if err := db2.Model(&ownerRow{}).Where("id = ?", "o1").Update("name", "rotated").Error; err != nil {
+		t.Fatalf("update db2: %v", err)
+	}
+	if err := s.Refresh(ctx, []Ref{{Kind: "owner", ID: "o1"}}); err != nil {
+		t.Fatalf("Refresh after pool rotation: %v", err)
+	}
+	if got, ok := owners.Get("o1"); !ok || got.Name != "rotated" {
+		t.Fatalf("o1 = %+v, %v; want Name=rotated", got, ok)
+	}
+}

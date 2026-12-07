@@ -92,6 +92,7 @@ func loadLiveStore(ctx context.Context, config *Config) error {
 		if err := runLiveStoreLoadHook(ctx, config); err != nil {
 			return err
 		}
+		live.SetDBProvider(config.ConfigStore.DB)
 		if err := live.LoadAll(ctx, config.ConfigStore.DB()); err != nil {
 			return fmt.Errorf("failed to load live store: %w", err)
 		}

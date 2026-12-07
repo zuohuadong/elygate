@@ -343,7 +343,7 @@ func (c *Collection[T]) Load(ctx context.Context, id string) (*T, bool, error) {
 	if !s.loaded.Load() {
 		return nil, false, ErrNotLoaded
 	}
-	if s.db == nil {
+	if s.currentDB() == nil {
 		return nil, false, ErrNoDatabase
 	}
 	if c.negative != nil {
