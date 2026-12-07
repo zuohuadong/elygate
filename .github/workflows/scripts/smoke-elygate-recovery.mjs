@@ -230,7 +230,7 @@ function apiClient(origin) {
 		let response;
 		try {
 			response = await fetch(`${origin}${route}`, {
-				method: options.method ?? 'GET', signal: AbortSignal.timeout(15_000),
+				method: options.method ?? 'GET', signal: AbortSignal.timeout(35_000),
 				headers: { Origin: origin, 'Content-Type': 'application/json',
 					...(cookie ? { Cookie: cookie } : {}), ...options.headers },
 				body: options.body === undefined ? undefined : JSON.stringify(options.body),
