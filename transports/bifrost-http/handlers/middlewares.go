@@ -1889,7 +1889,7 @@ func InitAuthMiddleware(store configstore.ConfigStore, wsTicketStore *WSTicketSt
 		am.setupToken.Store(&configuredSetupToken)
 	}
 
-	if authConfig == nil {
+	if authConfig == nil && logger != nil {
 		if configuredSetupToken != "" {
 			am.bootstrapToken.Store(&configuredSetupToken)
 			logger.Warn("================================================================")
@@ -1908,6 +1908,8 @@ func InitAuthMiddleware(store configstore.ConfigStore, wsTicketStore *WSTicketSt
 			logger.Warn("a setup token is configured.")
 			logger.Warn("================================================================")
 		}
+	} else if authConfig == nil && configuredSetupToken != "" {
+		am.bootstrapToken.Store(&configuredSetupToken)
 	}
 
 	// Load whitelisted routes from client config
@@ -2361,7 +2363,7 @@ func (m *AuthMiddleware) HasSetupToken() bool {
 // registered by the OSS server only: enterprise builds its own chain around APIMiddleware and
 // never installs this gate.
 func (m *AuthMiddleware) SetupLockMiddleware() schemas.BifrostHTTPMiddleware {
-	if !m.IsDashboardAuthActive() {
+	if !m.IsDashboardAuthActive() && logger != nil {
 		logger.Warn("================================================================")
 		if m.authConfig.Load() == nil {
 			logger.Warn("No admin account is configured for this Bifrost instance yet.")

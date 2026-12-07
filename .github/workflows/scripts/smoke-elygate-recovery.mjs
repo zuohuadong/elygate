@@ -226,16 +226,27 @@ async function healthyOrigin(ctx, side) {
 function apiClient(origin) {
 	let cookie = '';
 	return async (route, options = {}) => {
-		const response = await fetch(`${origin}${route}`, {
-			method: options.method ?? 'GET', signal: AbortSignal.timeout(15_000),
-			headers: { Origin: origin, 'Content-Type': 'application/json',
-				...(cookie ? { Cookie: cookie } : {}), ...options.headers },
-			body: options.body === undefined ? undefined : JSON.stringify(options.body),
-		});
-		check(response.status === (options.status ?? 200), `unexpected HTTP status ${response.status} at ${route.split('?')[0]}`);
+		const path = route.split('?')[0];
+		let response;
+		try {
+			response = await fetch(`${origin}${route}`, {
+				method: options.method ?? 'GET', signal: AbortSignal.timeout(15_000),
+				headers: { Origin: origin, 'Content-Type': 'application/json',
+					...(cookie ? { Cookie: cookie } : {}), ...options.headers },
+				body: options.body === undefined ? undefined : JSON.stringify(options.body),
+			});
+		} catch (error) {
+			throw new RecoveryFailure(`request error (${error?.name ?? 'Error'}) at ${path}`);
+		}
+		check(response.status === (options.status ?? 200), `unexpected HTTP status ${response.status} at ${path}`);
 		const session = response.headers.get('set-cookie');
 		if (session) cookie = session.split(';')[0];
-		return response.status === 204 ? null : response.json();
+		if (response.status === 204) return null;
+		try {
+			return await response.json();
+		} catch (error) {
+			throw new RecoveryFailure(`invalid JSON response (${error?.name ?? 'Error'}) at ${path}`);
+		}
 	};
 }
 
