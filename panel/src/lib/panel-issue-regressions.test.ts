@@ -382,7 +382,7 @@ describe('panel issue regressions', () => {
 			['ProfilePage', "i18n.t('profile.newPassword')"],
 			['Header', 'style="flex-shrink: 0; white-space: nowrap"'],
 			['Sidebar', "i18n.t('common.user')"],
-			['ui/sheet/sheet', 'i18n.t("common.close")'],
+			['ui/sheet/sheet', 'componentText(i18n, effectiveLocale, "common.close", config.localeMessages)'],
 			['ApiSettings', "i18n.t('api.keyNamePlaceholder')"],
 			['ApiSettings', '{permissionLabel(permission)}'],
 			['Layout', "e.key.toLowerCase() === 'k' || e.code === 'KeyK'"],
@@ -419,10 +419,10 @@ describe('panel issue regressions', () => {
 
 	test('dashboard and unknown-route titles use localized labels', async () => {
 		const translations = await Bun.file(new URL('./i18n.ts', import.meta.url)).text();
-		const adminApp = await Bun.file(`${process.cwd()}/node_modules/@svadmin/ui/dist/components/AdminApp.svelte`).text();
+		const adminRouteHelpers = await Bun.file(`${process.cwd()}/node_modules/@svadmin/ui/dist/components/admin-route-helpers.js`).text();
 		expect(translations).toContain("'common.dashboard': '运行概览'");
 		expect(translations).toContain("'common.dashboard': 'Operations overview'");
-		expect(adminApp).toContain("pageLabel = translation.t('common.pageNotFound');");
+		expect(adminRouteHelpers).toContain("pageLabel = t('common.pageNotFound');");
 	});
 
 	test('global search close control is localized at runtime', async () => {
@@ -444,11 +444,11 @@ describe('panel issue regressions', () => {
 
 	test('global search matches localized resource labels and unknown routes render a fresh 404', async () => {
 		const palette = await Bun.file(`${process.cwd()}/node_modules/@svadmin/ui/dist/components/CommandPalette.svelte`).text();
-		const adminApp = await Bun.file(`${process.cwd()}/node_modules/@svadmin/ui/dist/components/AdminApp.svelte`).text();
+		const routeOutlet = await Bun.file(`${process.cwd()}/node_modules/@svadmin/ui/dist/components/AdminAppRouteOutlet.svelte`).text();
 		expect(palette).toContain('value={`${r.name} ${r.label}`}');
 		expect(palette).toContain('value={`${"create-" + r.name} ${r.label}`}');
-		expect(adminApp).toContain("{#key renderedRoute + (renderedParams['resource'] ?? '')");
-		expect(adminApp).toContain('<ErrorComp status="404" />');
+		expect(routeOutlet).toContain("{#key `${resolved.path}:${renderedRoute}:${renderedResourceName ?? ''}:");
+		expect(routeOutlet).toContain('<ErrorComp status="404" />');
 	});
 
 	test('hash navigation remounts the admin router on the first route change', async () => {
