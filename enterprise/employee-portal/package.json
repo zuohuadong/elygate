@@ -8,9 +8,12 @@
     "dev:web": "vite --config web/vite.config.ts",
     "build": "bun run build:web && bun build src/index.ts --target=bun --outdir=dist/server",
     "build:web": "vite build --config web/vite.config.ts",
-    "check": "./node_modules/.bin/tsc --noEmit && ./node_modules/.bin/svelte-check --tsconfig web/tsconfig.json",
+    "check": "bun check --no-script -i && ./node_modules/.bin/svelte-check --tsconfig web/tsconfig.json",
     "test": "bun test",
-    "start": "bun dist/server/index.js"
+    "start": "bun dist/server/index.js",
+    "fmt": "bun fmt --no-script src test web",
+    "fmt:check": "bun fmt --no-script --check src test web",
+    "fmt:changed": "bun fmt --no-script --changed"
   },
   "dependencies": {
     "elysia": "1.4.29",
