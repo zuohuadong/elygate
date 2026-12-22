@@ -14,7 +14,7 @@ replace github.com/mark3labs/mcp-go => github.com/maximhq/mcp-go v0.0.0-20261215
 require (
 	github.com/maximhq/bifrost/core v1.21.0
 	github.com/maximhq/bifrost/framework v1.15.0
-	github.com/santhosh-tekuri/jsonschema/v6 v6.0.2
+	github.com/santhosh-tekuri/jsonschema/v6 v6.0.3
 	github.com/stretchr/testify v1.12.1
 	github.com/tidwall/gjson v1.18.0
 	golang.org/x/crypto v0.59.0
@@ -48,6 +48,7 @@ require (
 	github.com/andybalholm/brotli v1.3.0 // indirect
 	github.com/antlr4-go/antlr/v4 v4.13.1 // indirect
 	github.com/apapsch/go-jsonmerge/v2 v2.0.0 // indirect
+	github.com/asg017/sqlite-vec-go-bindings v0.1.7-alpha.2 // indirect
 	github.com/aws/aws-sdk-go-v2 v1.42.0 // indirect
 	github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream v1.7.10 // indirect
 	github.com/aws/aws-sdk-go-v2/config v1.32.14 // indirect
