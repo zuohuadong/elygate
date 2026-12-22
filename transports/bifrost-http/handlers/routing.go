@@ -977,8 +977,6 @@ func (h *RoutingHandler) deleteComplexityGeneration(ctx *fasthttp.RequestCtx) {
 			SendError(ctx, fasthttp.StatusConflict, err.Error())
 		case errors.Is(err, complexity.ErrNotAGeneration):
 			SendError(ctx, fasthttp.StatusBadRequest, err.Error())
-		case errors.Is(err, complexity.ErrClassifierUnavailable):
-			SendError(ctx, fasthttp.StatusServiceUnavailable, err.Error())
 		default:
 			SendError(ctx, fasthttp.StatusServiceUnavailable, fmt.Sprintf("failed to delete complexity generation: %v", err))
 		}

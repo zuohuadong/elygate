@@ -216,9 +216,9 @@
 			{:else}
 				<ul aria-busy={loading}>
 					{#each notifications as notification (notification.id)}
-						{@const actionHref = notificationActionHref(notification.action_path)}
-						{@const receipt = receipts[notification.id]}
-						<li class={`notification-row ${notification.severity}`} class:is-read={receipt?.read === true}>
+						{const actionHref = $derived(notificationActionHref(notification.action_path))}
+						{const receipt = $derived(receipts[notification.id])}
+						<li class={[`notification-row ${notification.severity}`, { "is-read": receipt?.read === true }]}>
 							<div class="notification-copy">
 								<div class="notification-title"><span class="severity-dot" aria-hidden="true"></span><strong>{notification.title}</strong><span class="severity-label">{severityLabel(notification.severity)}</span></div>
 								<p>{notification.message}</p>

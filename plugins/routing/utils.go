@@ -30,24 +30,28 @@ func (p *RoutingPlugin) resolveGovernanceScope(ctx *schemas.BifrostContext) (rul
 	if access == nil {
 		return rules.GovernanceScope{}, true
 	}
+	teamIDs, _ := ctx.Value(schemas.BifrostContextKeyGovernanceTeamIDs).([]string)
+	customerIDs, _ := ctx.Value(schemas.BifrostContextKeyGovernanceCustomerIDs).([]string)
 	return rules.GovernanceScope{
 		VirtualKeyID:   bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceVirtualKeyID),
 		VirtualKeyName: bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceVirtualKeyName),
 		UserID:         bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyUserID),
 		TeamID:         bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceTeamID),
 		TeamName:       bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceTeamName),
+		TeamIDs:        teamIDs,
 		CustomerID:     bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceCustomerID),
 		CustomerName:   bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceCustomerName),
+		CustomerIDs:    customerIDs,
 	}, true
 }
 
 // warnFallbacksOutsideAccess notes in the routing trail each fallback the request's access does
 // not allow. Governance refuses such a fallback before it reaches its provider, and once the chain
-// runs out the caller is answered with the primary's error, so without this a misconfigured rule
-// reads as a fallback that never ran (#3261). The chain is left as it was written: the refusal is
+// runs out the caller is answered with the primary's error, so without this a misconfigured router
+// reads as a fallback that never ran. The chain is left as it was written: the refusal is
 // governance's to make, per attempt. The warning is logged under engine and names who wrote the
-// chain, a routing rule ("Rule") or a model router ("Model router"), so an operator looks in the
-// right place. Only a matched rule or router target that names fallbacks pays for the check, and
+// chain (writer, e.g. "Model router"), so an operator looks in the right place. Only a matched
+// router target that names fallbacks pays for the check, and
 // the access it reads was already resolved for this request.
 func (p *RoutingPlugin) warnFallbacksOutsideAccess(ctx *schemas.BifrostContext, engine, writer, name string, fallbacks []schemas.Fallback) {
 	access, err := p.governance.ResolveAccess(ctx)

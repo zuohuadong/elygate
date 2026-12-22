@@ -1,12 +1,15 @@
-// Package routing provides the routing rule engine as a Bifrost plugin. It owns the rule
-// set, the compiled CEL programs behind each rule, and the request-complexity analyzer that
-// backs the complexity_tier variable.
+// Package routing provides model routers as a Bifrost plugin. It owns the routers' compiled
+// conditions and the classifiers that give a request its complexity tier.
 //
 // The plugin runs in PreRequestHook, after governance has resolved the request's virtual key
 // and stamped its scope on the context, and it drives the rest of the routing pipeline from
-// there: rules decide provider, model, fallback chain and key pin, and only then does the
+// there: routers decide provider, model, fallback chain and key pin, and only then does the
 // virtual key's provider allowlist get published and its providers load balanced. Requests
-// with no rules configured pay a single map check before that materialization.
+// with no router enabled pay a single counter read before that materialization.
+//
+// Routing rules stored by earlier versions are converted into model routers by the config store
+// migration routing_rules_to_model_routers when the gateway starts; nothing in this plugin reads
+// them.
 package routing
 
 import (
@@ -45,7 +48,7 @@ type Governance interface {
 	LoadBalanceProvider(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) error
 }
 
-const noSemanticClassifierLog = "Complexity analysis skipped: no embedding model is configured for the complexity router; continuing with existing routing path"
+const noSemanticClassifierLog = "Complexity analysis skipped: no embedding model is configured for the model router; continuing with existing routing path"
 
 // Config is the configuration for the routing plugin
 type Config struct {
@@ -94,7 +97,7 @@ func (c *Config) shadowQueueSizeOrDefault() int {
 	return c.ShadowQueueSize
 }
 
-// RoutingPlugin evaluates routing rules for every request.
+// RoutingPlugin evaluates routing rules and walks model routers for every request.
 type RoutingPlugin struct {
 	rules              rules.RuleStore
 	ownsRules          bool // Init built the rule store, so Cleanup closes it
@@ -115,8 +118,8 @@ type RoutingPlugin struct {
 
 	routers         atomic.Pointer[map[string]*modelRouterRuntime] // model routers by id, replaced whole under routersMu; see modelrouters.go
 	routersMu       sync.Mutex
-	routerMatcher   *rules.ModelRouterMatcher                   // enabled routers' routing; picks the one that takes a request
-	routerRecords   *livestore.Collection[registry.ModelRouter] // saved routers: name, targets and routing
+	routerMatcher   *rules.ModelRouterMatcher                   // enabled routers' routing; walks the ones that take a request
+	routerRecords   *livestore.Collection[registry.ModelRouter] // saved routers: name, mode, targets and routing
 	runtimeCtx      context.Context                             // with warmCoordinator and dimensionStore: what routers built later reuse
 	warmCoordinator complexity.WarmCoordinator
 	dimensionStore  complexity.EmbeddingDimensionStore
@@ -165,14 +168,12 @@ type RoutingPlugin struct {
 
 // Init initializes and returns a routing plugin instance.
 //
-// The rule store serves the routing rules live holds and is closed with the plugin.
-//
 // Parameters:
 //   - ctx: base context, used for the plugin's background work.
 //   - config: plugin flags; may be nil, in which case defaults apply.
-//   - logger: logger used by the engine and the rule store.
+//   - logger: logger used by the plugin.
 //   - configStore: configuration store model routers are read from; may be nil.
-//   - live: the live store holding the routing rules and the plugin's runtime state; must not be nil.
+//   - live: the live store holding the model routers and the plugin's runtime state; must not be nil.
 //   - governancePlugin: virtual key state and provider materialization; must not be nil.
 func Init(
 	ctx context.Context,
@@ -212,6 +213,9 @@ func InitFromStore(
 	}
 	if ruleStore == nil {
 		return nil, fmt.Errorf("rule store cannot be nil")
+	}
+	if governancePlugin == nil {
+		return nil, fmt.Errorf("governance store cannot be nil")
 	}
 
 	var live *livestore.Store
@@ -285,7 +289,9 @@ func InitFromStore(
 		// skip the work is written last. Absent a warm table this stays nil and
 		// each process warms independently, exactly as before.
 		if coordinator := newComplexityWarmCoordinator(config.Warm, newRoutingNodeID()); coordinator != nil {
-			plugin.semanticClassifier.SetWarmCoordinator(coordinator)
+			if plugin.semanticClassifier != nil {
+				plugin.semanticClassifier.SetWarmCoordinator(coordinator)
+			}
 			plugin.warmCoordinator = coordinator
 		}
 	}
@@ -296,11 +302,12 @@ func InitFromStore(
 	// to ask.
 	dimensions, err := newPersistentEmbeddingDimensionStore(ctx, configStore, live, logger)
 	if err != nil {
-		_ = plugin.semanticClassifier.Close()
 		return nil, fmt.Errorf("failed to initialize embedding width memory: %w", err)
 	}
 	if dimensions != nil {
-		plugin.semanticClassifier.SetEmbeddingDimensionStore(dimensions)
+		if plugin.semanticClassifier != nil {
+			plugin.semanticClassifier.SetEmbeddingDimensionStore(dimensions)
+		}
 		plugin.dimensionStore = dimensions
 		plugin.widths = dimensions
 	}
@@ -311,11 +318,13 @@ func InitFromStore(
 	if registry := newComplexityGenerationRegistry(configStore, logger, newRoutingNodeID(), plugin); registry != nil {
 		registryCtx, cancel := context.WithCancel(ctx)
 		plugin.generationsCancel = cancel
+		// Each router's classifier announces the namespace it is building through
+		// this (newModelRouterRuntime), so a peer's sweep can see a generation
+		// under construction rather than only one already in service.
 		plugin.generations = registry
-		// The classifier announces the namespace it is building through this,
-		// so a peer's sweep can see a generation under construction rather than
-		// only one already in service.
-		plugin.semanticClassifier.SetGenerationClaimer(registry)
+		if plugin.semanticClassifier != nil {
+			plugin.semanticClassifier.SetGenerationClaimer(registry)
+		}
 		plugin.generationsWg.Add(1)
 		go func() {
 			defer plugin.generationsWg.Done()
@@ -395,50 +404,10 @@ func (p *RoutingPlugin) ComplexityLLMStatus() complexity.LLMStatusInfo {
 	return p.llmClassifier.Status()
 }
 
-// RearmComplexitySemanticClassifier restarts semantic warmup after the given
-// provider's own configuration changed (key re-enabled, model list widened).
-// The classifier decides whether the change is worth acting on.
-func (p *RoutingPlugin) RearmComplexitySemanticClassifier(provider schemas.ModelProvider) {
-	if p.semanticClassifier != nil {
-		p.semanticClassifier.RearmForProvider(provider)
-	}
-	p.forEachModelRouter(func(rt *modelRouterRuntime) { rt.semantic.RearmForProvider(provider) })
-}
-
-// ValidateComplexityAnalyzerConfig runs the semantic classifier's own
-// validation before a handler persists a complexity configuration.
-//
-// Semantic configuration also requires the runtime classifier and embedding
-// executor that will apply it. Keyword-only configuration remains valid without
-// either dependency.
-func (p *RoutingPlugin) ValidateComplexityAnalyzerConfig(config *complexity.AnalyzerConfig) error {
-	resolved, err := complexity.ValidateAndNormalize(config)
-	if err != nil {
-		return err
-	}
-	usesSemantic := resolved.Classifier == complexity.ClassifierSemantic
-	if usesSemantic && resolved.Semantic != nil && p.semanticClassifier == nil {
-		return fmt.Errorf("semantic complexity classifier is unavailable")
-	}
-	if usesSemantic && resolved.Semantic != nil && p.embeddingExecutor() == nil {
-		return fmt.Errorf("semantic complexity embedding executor is unavailable")
-	}
-	if usesSemantic && p.semanticClassifier != nil {
-		if err := p.semanticClassifier.ValidateConfig(resolved); err != nil {
-			return err
-		}
-	}
-	usesDecision := resolved.Classifier == complexity.ClassifierDecision || (resolved.Semantic != nil && resolved.Semantic.Fallback == configstore.ComplexitySemanticFallbackDecision)
-	if usesDecision && p.decisionExecutor() == nil {
-		return fmt.Errorf("decision-model executor is unavailable")
-	}
-	if resolved.Classifier == complexity.ClassifierLLM && p.chatExecutor() == nil {
-		return fmt.Errorf("llm complexity classifier executor is unavailable")
-	}
-	if resolved.SessionRoutingEnabled() && p.sessions == nil {
-		return fmt.Errorf("complexity session routing requires a session store")
-	}
-	return nil
+// computeComplexity classifies the request for a routing rule's complexity_tier, with the
+// Complexity Router page's config.
+func (p *RoutingPlugin) computeComplexity(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) *complexity.ComplexityResult {
+	return p.computeRouterComplexity(ctx, req, p.complexityRuntime())
 }
 
 // ComplexitySemanticStatus returns the current semantic classifier readiness.
@@ -458,27 +427,54 @@ func (p *RoutingPlugin) RetryComplexitySemanticWarmup() (complexity.SemanticStat
 	return p.semanticClassifier.RetryWarmup()
 }
 
-// ListComplexityGenerations reports the exemplar generations held in the
-// vector stores of every model router, flagging each one some router serves.
-// Routers with identical settings share a generation, so a namespace is
-// listed once and is active if any router serves it.
-func (p *RoutingPlugin) ListComplexityGenerations(ctx context.Context) ([]complexity.GenerationInfo, error) {
-	if p.semanticClassifier == nil {
-		return []complexity.GenerationInfo{}, nil
+// RearmComplexitySemanticClassifier restarts semantic warmup after the given
+// provider's own configuration changed (key re-enabled, model list widened).
+// The classifier decides whether the change is worth acting on.
+func (p *RoutingPlugin) RearmComplexitySemanticClassifier(provider schemas.ModelProvider) {
+	p.forEachRouterClassifiers(func(rt *modelRouterRuntime) { rt.semantic.RearmForProvider(provider) })
+}
+
+// ValidateComplexityAnalyzerConfig validates a router's classifier settings before a handler
+// persists them, and checks that the runtime dependencies they need are wired: the embedding
+// executor for semantic classification, the decision and chat executors for the decision and llm
+// classifiers, and the session store for session routing. Keyword-only settings need none of them.
+func (p *RoutingPlugin) ValidateComplexityAnalyzerConfig(config *complexity.AnalyzerConfig) error {
+	resolved, err := complexity.ValidateAndNormalize(config)
+	if err != nil {
+		return err
 	}
-	generations, err := p.semanticClassifier.ListGenerations(ctx)
+	usesSemantic := resolved.Classifier == complexity.ClassifierSemantic
+	if usesSemantic && resolved.Semantic != nil && p.embeddingExecutor() == nil {
+		return fmt.Errorf("semantic complexity embedding executor is unavailable")
+	}
+	usesDecision := resolved.Classifier == complexity.ClassifierDecision || (resolved.Semantic != nil && resolved.Semantic.Fallback == configstore.ComplexitySemanticFallbackDecision)
+	if usesDecision && p.decisionExecutor() == nil {
+		return fmt.Errorf("decision-model executor is unavailable")
+	}
+	if resolved.Classifier == complexity.ClassifierLLM && p.chatExecutor() == nil {
+		return fmt.Errorf("llm complexity classifier executor is unavailable")
+	}
+	if resolved.SessionRoutingEnabled() && p.sessions == nil {
+		return fmt.Errorf("complexity session routing requires a session store")
+	}
+	return nil
+}
+
+// ListComplexityGenerations reports the exemplar generations in the configured vector store and
+// in every model router's own store, flagging each one some router serves. Routers with identical
+// settings share a generation, so a namespace is listed once and is active if any router serves it.
+// The configured store is listed itself, not only through the routers that use it: it keeps
+// generations no router serves any more, which the sweep must still see to reclaim them.
+func (p *RoutingPlugin) ListComplexityGenerations(ctx context.Context) ([]complexity.GenerationInfo, error) {
+	generations, err := complexity.ListStoreGenerations(ctx, p.configuredComplexityStore())
 	if err != nil {
 		return nil, err
-	}
-	routers := p.modelRouters()
-	if len(routers) == 0 {
-		return generations, nil
 	}
 	index := make(map[string]int, len(generations))
 	for i, generation := range generations {
 		index[generation.Namespace] = i
 	}
-	for _, rt := range routers {
+	for _, rt := range p.allClassifiers() {
 		if rt.semantic == nil {
 			continue
 		}
@@ -498,14 +494,17 @@ func (p *RoutingPlugin) ListComplexityGenerations(ctx context.Context) ([]comple
 	return generations, nil
 }
 
+// configuredComplexityStore is the vector store wired by SetComplexityVectorStore, or nil.
+func (p *RoutingPlugin) configuredComplexityStore() vectorstore.VectorStore {
+	if ptr := p.complexityVectorStore.Load(); ptr != nil {
+		return *ptr
+	}
+	return nil
+}
+
 // DeleteComplexityGeneration removes one retired exemplar generation.
 func (p *RoutingPlugin) DeleteComplexityGeneration(ctx context.Context, namespace string) error {
-	if p.semanticClassifier == nil {
-		// Reporting success here would tell an operator a generation was removed
-		// when nothing was even asked to remove it.
-		return complexity.ErrClassifierUnavailable
-	}
-	// The classifier can only see its own state, so on its own it would happily
+	// A classifier can only see its own state, so on its own it would happily
 	// delete a generation another node is serving. The registry knows what every
 	// node has claimed, and is asked the same question the sweep asks before it
 	// reclaims anything.
@@ -531,17 +530,11 @@ func (p *RoutingPlugin) DeleteComplexityGeneration(ctx context.Context, namespac
 // would fail. The classifier's own guards — the serving generation, in-flight
 // requests, a warm in progress — still apply.
 //
-// With several model routers, a generation one router serves is refused even
-// when the router asked holds it retired, and each router whose store holds it
-// deletes it: a shared vector store holds every router's, an embedded one only
-// its own router's.
+// A generation one router serves is refused even when the router asked holds
+// it retired, and each router whose store holds it deletes it: a shared vector
+// store holds every router's, an embedded one only its own router's. One no
+// router's classifier holds is deleted from the configured store directly.
 func (p *RoutingPlugin) deleteComplexityGenerationUnchecked(ctx context.Context, namespace string) error {
-	if p.semanticClassifier == nil {
-		return complexity.ErrClassifierUnavailable
-	}
-	if len(p.modelRouters()) == 0 {
-		return p.semanticClassifier.DeleteGeneration(ctx, namespace)
-	}
 	var holders []*complexity.SemanticClassifier
 	for _, rt := range p.allClassifiers() {
 		if rt.semantic == nil {
@@ -562,7 +555,7 @@ func (p *RoutingPlugin) deleteComplexityGenerationUnchecked(ctx context.Context,
 		}
 	}
 	if len(holders) == 0 {
-		return p.semanticClassifier.DeleteGeneration(ctx, namespace)
+		return complexity.DeleteStoreGeneration(ctx, p.configuredComplexityStore(), namespace)
 	}
 	for _, holder := range holders {
 		if err := holder.DeleteGeneration(ctx, namespace); err != nil {
@@ -572,14 +565,13 @@ func (p *RoutingPlugin) deleteComplexityGenerationUnchecked(ctx context.Context,
 	return nil
 }
 
-// PreRequestHook evaluates routing rules, then materializes the virtual key's provider choice
-// for whatever provider/model the rules settled on.
+// PreRequestHook walks the model routers, then materializes the virtual key's provider choice for
+// whatever provider and model they settled on.
 //
-// The order inside this hook is load bearing: a matched rule can rewrite provider, model and
-// fallbacks, so the virtual key's provider allowlist and its load balancer must both see the
-// post-rule values. Both of those belong to the governance plugin and are invoked from here
-// rather than from governance's own hook, which runs earlier so that rules evaluate against a
-// fully stamped context.
+// The order inside this hook is load bearing: a router can rewrite provider, model and fallbacks,
+// so the virtual key's provider allowlist and its load balancer must both see what it chose. Both
+// of those belong to the governance plugin and are invoked from here rather than from governance's
+// own hook, which runs earlier so that routers are walked against a fully stamped context.
 //
 // It handles both normal body-having requests (routing on req.Model) and large-payload
 // streaming requests (routing on LargePayloadMetadata.Model from ctx, since the body is
@@ -611,18 +603,24 @@ func (p *RoutingPlugin) PreRequestHook(ctx *schemas.BifrostContext, req *schemas
 		return nil
 	}
 
-	decision, err := p.applyRoutingRules(ctx, req, scope)
-	if err != nil {
-		return err
+	// A safeguard classifier call keeps the classifier model the operator configured; routers
+	// written for generation traffic do not apply to it. Access checks below still do.
+	var decision *rules.Decision
+	var chainFromRouter string
+	if req.SafeguardStage() == 0 {
+		var err error
+		decision, err = p.applyRoutingRules(ctx, req, scope)
+		if err != nil {
+			return err
+		}
+		// Model routers run before the virtual key's allowlist and load balancing, which must see
+		// the model they choose.
+		chainFromRouter = p.applyModelRouters(ctx, req, scope, false)
 	}
-	// Model routers run after the routing rules and before the virtual key's
-	// allowlist and load balancing, which must see the model they choose.
-	chainFromRouter := p.applyModelRouters(ctx, req, scope)
 
 	_, routedModel, routedFallbacks := req.GetRequestFields()
-	// Here and not in applyRoutingRules: the large-payload path routes a synthetic request and
-	// attaches none of its fallbacks, so only this path carries a chain governance can refuse.
-	// The chain is the model router's when its target replaced it, and the rule's otherwise.
+	// Here and not in the walk: the large-payload path routes a synthetic request and attaches
+	// none of its fallbacks, so only this path carries a chain governance can refuse.
 	switch {
 	case chainFromRouter != "":
 		p.warnFallbacksOutsideAccess(ctx, schemas.RoutingEngineModelRouter, "Model router", chainFromRouter, routedFallbacks)
@@ -640,13 +638,18 @@ func (p *RoutingPlugin) PreRequestHook(ctx *schemas.BifrostContext, req *schemas
 }
 
 // routeLargePayloadModel wraps a model string in a synthetic BifrostRequest, runs the same
-// rule evaluation and virtual key materialization as the main PreRequestHook path, and returns the resolved
-// model (provider-prefixed when a provider was selected, plain model otherwise). Used by the
-// large-payload branch where req.Model is empty because the body wasn't parsed.
+// model router walk and virtual key materialization as the main PreRequestHook path, and returns
+// the resolved model (provider-prefixed when a provider was selected, plain model otherwise). Used
+// by the large-payload branch where req.Model is empty because the body wasn't parsed.
+//
+// The synthetic request carries no messages, so a classifier router has nothing to classify here:
+// it routes only on a tier the session already remembers, and otherwise passes the request on (see
+// applyModelRouters). Only the model is read back, so a target's fallbacks are not attached; its
+// key pin and first-token deadline are, since both live on ctx.
 func (p *RoutingPlugin) routeLargePayloadModel(ctx *schemas.BifrostContext, scope rules.GovernanceScope, modelIn string, requestType schemas.RequestType) (string, error) {
 	// Parse a provider-prefixed model string the same way the transport does for
 	// body-having requests, so an explicit prefix like "openai/gpt-4o" lands in
-	// ChatRequest.Provider and rule evaluation honors the caller's routing intent.
+	// ChatRequest.Provider and the routers see the caller's routing intent.
 	providerIn, parsedModel := schemas.ParseModelString(modelIn, "")
 	synthetic := &schemas.BifrostRequest{
 		RequestType: requestType,
@@ -656,6 +659,7 @@ func (p *RoutingPlugin) routeLargePayloadModel(ctx *schemas.BifrostContext, scop
 	if _, err := p.applyRoutingRules(ctx, synthetic, scope); err != nil {
 		return modelIn, err
 	}
+	p.applyModelRouters(ctx, synthetic, scope, true)
 
 	// Publish before load balancing, exactly as the body-having path does: the allowlist is
 	// matched against the key's allowed/blacklisted model patterns, which are written against
@@ -850,12 +854,12 @@ func (p *RoutingPlugin) persistComplexityTurnTier(ctx *schemas.BifrostContext) {
 		return
 	}
 	sessionID, _ := ctx.Value(schemas.BifrostContextKeySessionID).(string)
-	if sessionID == "" {
+	// Only a turn of the conversation sets the turn's tier; a side request routes on its own.
+	if sessionID == "" || claudeCodeSideRequest(ctx) {
 		return
 	}
-	// One request can be classified for a routing rule's complexity_tier and
-	// by the model router that takes it. Each keeps its own tier, so a
-	// continuation resumes each on the tier it gave this turn.
+	// One request can be classified by several routers on its way through the walk. Each keeps
+	// its own tier, so a continuation resumes each on the tier it gave this turn.
 	tiers, _ := ctx.Value(modelRouterTiersKey{}).(map[string]routerTier)
 	for routerID, entry := range tiers {
 		if entry.result == nil || entry.result.Tier == "" {
@@ -883,17 +887,19 @@ func (p *RoutingPlugin) Cleanup() error {
 		p.closeComplexitySuggestions()
 		p.closeComplexityCapture()
 		p.closeModelRouters()
-		p.routerMatcher.Close()
-		if p.ownsRules {
+		if p.routerMatcher != nil {
+			p.routerMatcher.Close()
+		}
+		if p.ownsRules && p.rules != nil {
 			p.rules.Close()
 		}
 		if p.semanticClassifier != nil {
-			if err := p.semanticClassifier.Close(); err != nil {
+			if err := p.semanticClassifier.Close(); err != nil && p.logger != nil {
 				p.logger.Warn("[Routing] failed to close semantic classifier: %v", err)
 			}
 		}
 		p.widths.close()
-		if p.ownsLive {
+		if p.ownsLive && p.live != nil {
 			p.live.Close()
 		}
 		p.logger.Debug("[Routing] plugin cleaned up")

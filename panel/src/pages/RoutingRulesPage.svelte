@@ -187,11 +187,11 @@
 		<div><p class="eyebrow">{getAppName()} / {i18n.t('elygate.enterprise')}</p><h1>{i18n.t('elygate.routingRules')}</h1>{#if viewMode === 'list' || viewMode === 'tree'}<p>{viewMode === 'tree' ? i18n.t('elygate.routingTreeHint') : i18n.t('elygate.routingRulesStructuredHint')}</p>{/if}</div>
 		<div class="heading-actions">
 			<div class="view-switch" role="group" aria-label={i18n.locale === 'zh-CN' ? '路由视图' : 'Routing view'}>
-				<button type="button" class:is-active={viewMode === 'list'} aria-pressed={viewMode === 'list'} onclick={() => (viewMode = 'list')}><List size={16} aria-hidden="true" />{i18n.t('elygate.tableView')}</button>
-				<button type="button" class:is-active={viewMode === 'tree'} aria-pressed={viewMode === 'tree'} onclick={() => (viewMode = 'tree')}><GitBranch size={16} aria-hidden="true" />{i18n.t('elygate.treeView')}</button>
-				<button type="button" class:is-active={viewMode === 'simulation'} aria-pressed={viewMode === 'simulation'} onclick={() => (viewMode = 'simulation')}><FlaskConical size={16} aria-hidden="true" />{i18n.t('elygate.routingSimulation')}</button>
-				<button type="button" class:is-active={viewMode === 'shadow'} aria-pressed={viewMode === 'shadow'} onclick={() => (viewMode = 'shadow')}><Split size={16} aria-hidden="true" />{i18n.locale === 'zh-CN' ? '在线灰度' : 'Shadow'}</button>
-				<button type="button" class:is-active={viewMode === 'releases'} aria-pressed={viewMode === 'releases'} onclick={() => (viewMode = 'releases')}><History size={16} aria-hidden="true" />{i18n.locale === 'zh-CN' ? '发布记录' : 'Releases'}</button>
+				<button type="button" class={{ "is-active": viewMode === 'list' }} aria-pressed={viewMode === 'list'} onclick={() => (viewMode = 'list')}><List size={16} aria-hidden="true" />{i18n.t('elygate.tableView')}</button>
+				<button type="button" class={{ "is-active": viewMode === 'tree' }} aria-pressed={viewMode === 'tree'} onclick={() => (viewMode = 'tree')}><GitBranch size={16} aria-hidden="true" />{i18n.t('elygate.treeView')}</button>
+				<button type="button" class={{ "is-active": viewMode === 'simulation' }} aria-pressed={viewMode === 'simulation'} onclick={() => (viewMode = 'simulation')}><FlaskConical size={16} aria-hidden="true" />{i18n.t('elygate.routingSimulation')}</button>
+				<button type="button" class={{ "is-active": viewMode === 'shadow' }} aria-pressed={viewMode === 'shadow'} onclick={() => (viewMode = 'shadow')}><Split size={16} aria-hidden="true" />{i18n.locale === 'zh-CN' ? '在线灰度' : 'Shadow'}</button>
+				<button type="button" class={{ "is-active": viewMode === 'releases' }} aria-pressed={viewMode === 'releases'} onclick={() => (viewMode = 'releases')}><History size={16} aria-hidden="true" />{i18n.locale === 'zh-CN' ? '发布记录' : 'Releases'}</button>
 			</div>
 			{#if viewMode === 'list' || viewMode === 'tree'}<button class="primary" type="button" onclick={openCreate}><Plus size={16} aria-hidden="true" />{i18n.t('elygate.create')}</button>{/if}
 		</div>
@@ -206,7 +206,7 @@
 	{#if viewMode === 'list'}
 		<div class="rule-list" aria-busy={isLoading}>
 			{#each sortedRules as rule, index (String(rule.id))}
-				<article class:disabled={rule.enabled === false}><div class="priority"><span>{index + 1}</span><small>P{Number(rule.priority ?? 0)}</small></div><div class="rule-main"><header><div><h2>{String(rule.name)}</h2><span>{scopeLabel(rule.scope)}{rule.scope_id ? ` / ${String(rule.scope_id)}` : ''}</span></div><code>{String(rule.cel_expression || 'true')}</code></header><div class="targets">{#each Array.isArray(rule.targets) ? rule.targets.filter(isJsonRecord) : [] as target, targetIndex (targetIndex)}<span>{String(target.provider ?? '*')} / {String(target.model ?? '*')} · {(Number(target.weight ?? 0) * 100).toFixed(0)}%</span>{/each}</div>{#if Array.isArray(rule.fallbacks) && rule.fallbacks.length}<p>↳ {i18n.t('elygate.fallbacks')}: {rule.fallbacks.map(fallbackLabel).join(' → ')}</p>{/if}</div><div class="row-actions"><button type="button" disabled={isSaving || isRuleBusy(String(rule.id ?? ''))} onclick={() => void toggleEnabled(rule)}>{rule.enabled === false ? i18n.t('elygate.enable') : i18n.t('elygate.disable')}</button><button type="button" disabled={isSaving || isLoading || isRuleBusy(String(rule.id ?? ''))} onclick={() => openEdit(rule)}>{i18n.t('elygate.edit')}</button><button class="danger" type="button" disabled={isSaving || isRuleBusy(String(rule.id ?? ''))} onclick={() => void remove(rule)}>{i18n.t('elygate.delete')}</button></div></article>
+				<article class={{ disabled: rule.enabled === false }}><div class="priority"><span>{index + 1}</span><small>P{Number(rule.priority ?? 0)}</small></div><div class="rule-main"><header><div><h2>{String(rule.name)}</h2><span>{scopeLabel(rule.scope)}{rule.scope_id ? ` / ${String(rule.scope_id)}` : ''}</span></div><code>{String(rule.cel_expression || 'true')}</code></header><div class="targets">{#each Array.isArray(rule.targets) ? rule.targets.filter(isJsonRecord) : [] as target, targetIndex (targetIndex)}<span>{String(target.provider ?? '*')} / {String(target.model ?? '*')} · {(Number(target.weight ?? 0) * 100).toFixed(0)}%</span>{/each}</div>{#if Array.isArray(rule.fallbacks) && rule.fallbacks.length}<p>↳ {i18n.t('elygate.fallbacks')}: {rule.fallbacks.map(fallbackLabel).join(' → ')}</p>{/if}</div><div class="row-actions"><button type="button" disabled={isSaving || isRuleBusy(String(rule.id ?? ''))} onclick={() => void toggleEnabled(rule)}>{rule.enabled === false ? i18n.t('elygate.enable') : i18n.t('elygate.disable')}</button><button type="button" disabled={isSaving || isLoading || isRuleBusy(String(rule.id ?? ''))} onclick={() => openEdit(rule)}>{i18n.t('elygate.edit')}</button><button class="danger" type="button" disabled={isSaving || isRuleBusy(String(rule.id ?? ''))} onclick={() => void remove(rule)}>{i18n.t('elygate.delete')}</button></div></article>
 			{:else}<p>{isLoading ? i18n.t('elygate.loading') : i18n.t('elygate.empty')}</p>{/each}
 		</div>
 	{:else}
@@ -214,7 +214,7 @@
 			<div class="source-node"><span>HTTP / MCP</span><strong>{i18n.t('elygate.requestEntry')}</strong></div>
 			{#each sortedRules as rule, index (String(rule.id))}
 				<div class="flow-arrow" aria-hidden="true"><span>{index === 0 ? i18n.t('elygate.evaluate') : i18n.t('elygate.noMatch')}</span>↓</div>
-				<article class="tree-node" class:disabled={rule.enabled === false}>
+				<article class={["tree-node", { disabled: rule.enabled === false }]}>
 					<header><div><small>P{Number(rule.priority ?? 0)} · {scopeLabel(rule.scope)}</small><h2>{String(rule.name)}</h2></div><button type="button" disabled={isSaving || isLoading || isRuleBusy(String(rule.id ?? ''))} onclick={() => openEdit(rule)}>{i18n.t('elygate.edit')}</button></header>
 					<code>{String(rule.cel_expression || 'true')}</code>
 					<div class="branch-grid">

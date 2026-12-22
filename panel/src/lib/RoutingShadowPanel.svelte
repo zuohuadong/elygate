@@ -213,7 +213,7 @@
 					</thead>
 					<tbody>
 						{#each status.reports as item, index (`${item.timestamp}-${index}`)}
-							<tr class:mismatch={!item.match || Boolean(item.candidate_error)}>
+							<tr class={{ mismatch: !item.match || Boolean(item.candidate_error) }}>
 								<td><time datetime={item.timestamp}>{new Date(item.timestamp).toLocaleTimeString(i18n.locale)}</time></td>
 								<td><code>{item.provider || '*'} / {item.model || '*'}</code></td>
 								<td>

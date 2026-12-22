@@ -4,48 +4,97 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"testing"
 
+	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/modelcatalog"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
-	"github.com/valyala/fasthttp"
+	"gorm.io/gorm"
 )
 
 type catalogWriteTestManager struct {
 	ProviderManager
-	writeErr error
-	entries  []ModelPricingAttributesEntry
+	reloadErr   error
+	reloadCalls int
 }
 
-func (m *catalogWriteTestManager) UpsertModelPricingAttributes(_ context.Context, entries []ModelPricingAttributesEntry) error {
-	m.entries = entries
-	return m.writeErr
+func (m *catalogWriteTestManager) ReloadPricing(context.Context) error {
+	m.reloadCalls++
+	return m.reloadErr
+}
+
+type catalogWriteTestStore struct {
+	configstore.ConfigStore
+	upsertErr error
+}
+
+func (s *catalogWriteTestStore) UpsertModelPricingAttributes(ctx context.Context, model, provider string, attrs map[string]string, tx ...*gorm.DB) (int64, error) {
+	if s.upsertErr != nil {
+		return 0, s.upsertErr
+	}
+	return s.ConfigStore.UpsertModelPricingAttributes(ctx, model, provider, attrs, tx...)
+}
+
+func newCatalogWriteTestHandler(tb testing.TB, upsertErr error) (*ProviderHandler, *catalogWriteTestManager, configstore.ConfigStore) {
+	tb.Helper()
+	ctx := context.Background()
+	cs, err := configstore.NewConfigStore(ctx, &configstore.Config{
+		Enabled: true,
+		Type:    configstore.ConfigStoreTypeSQLite,
+		Config:  &configstore.SQLiteConfig{Path: filepath.Join(tb.TempDir(), "config.db")},
+	}, bifrost.NewNoOpLogger())
+	if err != nil {
+		tb.Fatal(err)
+	}
+	tb.Cleanup(func() { _ = cs.Close(ctx) })
+	row := &tables.TableModelPricing{Model: "gpt-test", Provider: "openai", Mode: "chat"}
+	if err := cs.UpsertModelPrices(ctx, row); err != nil {
+		tb.Fatal(err)
+	}
+	store := &catalogWriteTestStore{ConfigStore: cs, upsertErr: upsertErr}
+	manager := &catalogWriteTestManager{}
+	handler := &ProviderHandler{
+		config:      &lib.Config{ModelCatalog: &modelcatalog.ModelCatalog{}},
+		configStore: store,
+		manager:     manager,
+	}
+	return handler, manager, cs
 }
 
 func TestModelCatalogWriteAuditOutcome(t *testing.T) {
 	cause := errors.New("pricing refresh unavailable")
 	for _, tc := range []struct {
-		name   string
-		err    error
-		status int
-		events int
+		name      string
+		writeErr  error
+		reloadErr error
+		status    int
+		events    int
 	}{
-		{"success", nil, 204, 1},
-		{"write rejected", cause, 500, 0},
-		{"committed refresh failed", &lib.SavedNotAppliedError{Err: cause}, 500, 1},
-		{"wrapped committed refresh failed", fmt.Errorf("peer refresh: %w", &lib.SavedNotAppliedError{Err: cause}), 500, 1},
+		{"success", nil, nil, 204, 1},
+		{"write rejected", cause, nil, 500, 0},
+		{"committed refresh failed", nil, &lib.SavedNotAppliedError{Err: cause}, 500, 1},
+		{"wrapped committed refresh failed", nil, fmt.Errorf("peer refresh: %w", &lib.SavedNotAppliedError{Err: cause}), 500, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			manager := &catalogWriteTestManager{writeErr: tc.err}
-			handler := &ProviderHandler{manager: manager}
-			request := &fasthttp.RequestCtx{}
+			handler, manager, cs := newCatalogWriteTestHandler(t, tc.writeErr)
+			manager.reloadErr = tc.reloadErr
+			request := newBareRequestCtx()
 			request.Request.SetBodyString(`[{"model":" gpt-test ","provider":" openai ","additional_attributes":{"__proto__":"retained","constructor":"","description":"private-description"}}]`)
 			handler.upsertModelCatalogEntries(request)
 			if request.Response.StatusCode() != tc.status {
 				t.Fatalf("status = %d, want %d", request.Response.StatusCode(), tc.status)
 			}
-			if len(manager.entries) != 1 || manager.entries[0].Model != "gpt-test" || manager.entries[0].Provider != "openai" {
-				t.Fatalf("unexpected normalized batch: %#v", manager.entries)
+			if tc.writeErr == nil {
+				rows, err := cs.GetModelPrices(context.Background())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(rows) != 1 || rows[0].AdditionalAttributes["__proto__"] != "retained" || rows[0].AdditionalAttributes["description"] != "private-description" || rows[0].AdditionalAttributes["constructor"] != "" {
+					t.Fatalf("unexpected stored attributes: %#v", rows)
+				}
 			}
 			changes, _ := request.UserValue(configstore.AuditChangesUserValueKey).([]configstore.AuditChange)
 			if len(changes) != tc.events {
@@ -68,12 +117,12 @@ func TestModelCatalogWriteRejectsInvalidBatchBeforeMutation(t *testing.T) {
 		`[{"model":"gpt-test","provider":"openai"},{"model":" ","provider":"openai"}]`,
 	} {
 		t.Run(body, func(t *testing.T) {
-			manager := &catalogWriteTestManager{}
-			request := &fasthttp.RequestCtx{}
+			handler, manager, _ := newCatalogWriteTestHandler(t, nil)
+			request := newBareRequestCtx()
 			request.Request.SetBodyString(body)
-			(&ProviderHandler{manager: manager}).upsertModelCatalogEntries(request)
-			if request.Response.StatusCode() != 400 || manager.entries != nil {
-				t.Fatalf("invalid batch reached mutation: status=%d entries=%#v", request.Response.StatusCode(), manager.entries)
+			handler.upsertModelCatalogEntries(request)
+			if request.Response.StatusCode() != 400 || manager.reloadCalls != 0 {
+				t.Fatalf("invalid batch reached mutation: status=%d reloadCalls=%d", request.Response.StatusCode(), manager.reloadCalls)
 			}
 			if request.UserValue(configstore.AuditChangesUserValueKey) != nil {
 				t.Fatal("rejected batch recorded a successful audit event")
@@ -90,9 +139,8 @@ func TestModelCatalogRefreshErrorUnwrap(t *testing.T) {
 }
 
 func BenchmarkModelCatalogWriteAudit(b *testing.B) {
-	manager := &catalogWriteTestManager{}
-	handler := &ProviderHandler{manager: manager}
-	request := &fasthttp.RequestCtx{}
+	handler, _, _ := newCatalogWriteTestHandler(b, nil)
+	request := newBareRequestCtx()
 	request.Request.SetBodyString(`[{"model":"gpt-test","provider":"openai","additional_attributes":{"description":"model"}}]`)
 	b.ReportAllocs()
 	b.ResetTimer()

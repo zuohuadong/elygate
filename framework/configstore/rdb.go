@@ -16,12 +16,15 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/bytedance/sonic"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	bifrost "github.com/maximhq/bifrost/core"
+	mcputils "github.com/maximhq/bifrost/core/mcp/utils"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
@@ -50,6 +53,11 @@ type RDBConfigStore struct {
 	// instead of requiring a second service.
 	sqlitePath  string
 	postgresDSN string
+
+	// relayGrantTables are the grant tables beyond virtual keys whose route lists a relay edit
+	// prunes in its own transaction (see RegisterRelayGrantTable).
+	relayGrantTablesMu sync.RWMutex
+	relayGrantTables   []RelayGrantTable
 }
 
 // getWeight safely dereferences a *float64 weight pointer, returning 1.0 as default if nil.
@@ -173,72 +181,74 @@ func toolSyncIntervalDurationToStoredSeconds(interval time.Duration) (int, error
 // SchemaKeyFromTableKey converts a database key to a schema key.
 func SchemaKeyFromTableKey(dbKey tables.TableKey) schemas.Key {
 	return schemas.Key{
-		ID:                     dbKey.KeyID,
-		Name:                   dbKey.Name,
-		Value:                  dbKey.Value,
-		Models:                 dbKey.Models,
-		BlacklistedModels:      dbKey.BlacklistedModels,
-		Weight:                 getWeight(dbKey.Weight),
-		Enabled:                dbKey.Enabled,
-		UseForBatchAPI:         dbKey.UseForBatchAPI,
-		UseAnthropicEndpoints:  dbKey.UseAnthropicEndpoints,
-		UseOpenAIEndpoints:     dbKey.UseOpenAIEndpoints,
-		DisableContentLogging:  dbKey.DisableContentLogging,
-		ServiceTier:            dbKey.ServiceTier,
-		AzureKeyConfig:         dbKey.AzureKeyConfig,
-		VertexKeyConfig:        dbKey.VertexKeyConfig,
-		BedrockKeyConfig:       dbKey.BedrockKeyConfig,
-		BedrockMantleKeyConfig: dbKey.BedrockMantleKeyConfig,
-		SageMakerKeyConfig:     dbKey.SageMakerKeyConfig,
-		Aliases:                dbKey.Aliases,
-		VLLMKeyConfig:          dbKey.VLLMKeyConfig,
-		ReplicateKeyConfig:     dbKey.ReplicateKeyConfig,
-		OllamaKeyConfig:        dbKey.OllamaKeyConfig,
-		SGLKeyConfig:           dbKey.SGLKeyConfig,
-		DatabricksKeyConfig:    dbKey.DatabricksKeyConfig,
-		CloudflareKeyConfig:    dbKey.CloudflareKeyConfig,
-		AnthropicKeyConfig:     dbKey.AnthropicKeyConfig,
-		OAuthKeyConfig:         dbKey.OAuthKeyConfig,
-		ConfigHash:             dbKey.ConfigHash,
-		Status:                 schemas.KeyStatusType(dbKey.Status),
-		Description:            dbKey.Description,
+		ID:                      dbKey.KeyID,
+		Name:                    dbKey.Name,
+		Value:                   dbKey.Value,
+		Models:                  dbKey.Models,
+		BlacklistedModels:       dbKey.BlacklistedModels,
+		Weight:                  getWeight(dbKey.Weight),
+		Enabled:                 dbKey.Enabled,
+		UseForBatchAPI:          dbKey.UseForBatchAPI,
+		UseAnthropicEndpoints:   dbKey.UseAnthropicEndpoints,
+		UseOpenAIEndpoints:      dbKey.UseOpenAIEndpoints,
+		DisableContentLogging:   dbKey.DisableContentLogging,
+		ServiceTier:             dbKey.ServiceTier,
+		AzureKeyConfig:          dbKey.AzureKeyConfig,
+		VertexKeyConfig:         dbKey.VertexKeyConfig,
+		BedrockKeyConfig:        dbKey.BedrockKeyConfig,
+		BedrockMantleKeyConfig:  dbKey.BedrockMantleKeyConfig,
+		SageMakerKeyConfig:      dbKey.SageMakerKeyConfig,
+		Aliases:                 dbKey.Aliases,
+		VLLMKeyConfig:           dbKey.VLLMKeyConfig,
+		ReplicateKeyConfig:      dbKey.ReplicateKeyConfig,
+		OllamaKeyConfig:         dbKey.OllamaKeyConfig,
+		SGLKeyConfig:            dbKey.SGLKeyConfig,
+		DatabricksKeyConfig:     dbKey.DatabricksKeyConfig,
+		CloudflareKeyConfig:     dbKey.CloudflareKeyConfig,
+		CoreWeaveForgeKeyConfig: dbKey.CoreWeaveForgeKeyConfig,
+		AnthropicKeyConfig:      dbKey.AnthropicKeyConfig,
+		OAuthKeyConfig:          dbKey.OAuthKeyConfig,
+		ConfigHash:              dbKey.ConfigHash,
+		Status:                  schemas.KeyStatusType(dbKey.Status),
+		Description:             dbKey.Description,
 	}
 }
 
 // tableKeyFromSchemaKey converts a schema key to a database key.
 func tableKeyFromSchemaKey(provider tables.TableProvider, key schemas.Key) (tables.TableKey, error) {
 	dbKey := tables.TableKey{
-		Provider:               provider.Name,
-		ProviderID:             provider.ID,
-		KeyID:                  key.ID,
-		Name:                   key.Name,
-		Value:                  key.Value,
-		Models:                 key.Models,
-		BlacklistedModels:      key.BlacklistedModels,
-		Weight:                 &key.Weight,
-		Enabled:                key.Enabled,
-		UseForBatchAPI:         key.UseForBatchAPI,
-		UseAnthropicEndpoints:  key.UseAnthropicEndpoints,
-		UseOpenAIEndpoints:     key.UseOpenAIEndpoints,
-		DisableContentLogging:  key.DisableContentLogging,
-		ServiceTier:            key.ServiceTier,
-		AzureKeyConfig:         key.AzureKeyConfig,
-		VertexKeyConfig:        key.VertexKeyConfig,
-		BedrockKeyConfig:       key.BedrockKeyConfig,
-		BedrockMantleKeyConfig: key.BedrockMantleKeyConfig,
-		SageMakerKeyConfig:     key.SageMakerKeyConfig,
-		Aliases:                key.Aliases,
-		VLLMKeyConfig:          key.VLLMKeyConfig,
-		ReplicateKeyConfig:     key.ReplicateKeyConfig,
-		OllamaKeyConfig:        key.OllamaKeyConfig,
-		SGLKeyConfig:           key.SGLKeyConfig,
-		DatabricksKeyConfig:    key.DatabricksKeyConfig,
-		CloudflareKeyConfig:    key.CloudflareKeyConfig,
-		AnthropicKeyConfig:     key.AnthropicKeyConfig,
-		OAuthKeyConfig:         key.OAuthKeyConfig,
-		ConfigHash:             key.ConfigHash,
-		Status:                 string(key.Status),
-		Description:            key.Description,
+		Provider:                provider.Name,
+		ProviderID:              provider.ID,
+		KeyID:                   key.ID,
+		Name:                    key.Name,
+		Value:                   key.Value,
+		Models:                  key.Models,
+		BlacklistedModels:       key.BlacklistedModels,
+		Weight:                  &key.Weight,
+		Enabled:                 key.Enabled,
+		UseForBatchAPI:          key.UseForBatchAPI,
+		UseAnthropicEndpoints:   key.UseAnthropicEndpoints,
+		UseOpenAIEndpoints:      key.UseOpenAIEndpoints,
+		DisableContentLogging:   key.DisableContentLogging,
+		ServiceTier:             key.ServiceTier,
+		AzureKeyConfig:          key.AzureKeyConfig,
+		VertexKeyConfig:         key.VertexKeyConfig,
+		BedrockKeyConfig:        key.BedrockKeyConfig,
+		BedrockMantleKeyConfig:  key.BedrockMantleKeyConfig,
+		SageMakerKeyConfig:      key.SageMakerKeyConfig,
+		Aliases:                 key.Aliases,
+		VLLMKeyConfig:           key.VLLMKeyConfig,
+		ReplicateKeyConfig:      key.ReplicateKeyConfig,
+		OllamaKeyConfig:         key.OllamaKeyConfig,
+		SGLKeyConfig:            key.SGLKeyConfig,
+		DatabricksKeyConfig:     key.DatabricksKeyConfig,
+		CloudflareKeyConfig:     key.CloudflareKeyConfig,
+		CoreWeaveForgeKeyConfig: key.CoreWeaveForgeKeyConfig,
+		AnthropicKeyConfig:      key.AnthropicKeyConfig,
+		OAuthKeyConfig:          key.OAuthKeyConfig,
+		ConfigHash:              key.ConfigHash,
+		Status:                  string(key.Status),
+		Description:             key.Description,
 	}
 
 	if key.AzureKeyConfig != nil {
@@ -254,11 +264,17 @@ func tableKeyFromSchemaKey(provider tables.TableProvider, key schemas.Key) (tabl
 		dbKey.VertexAuthCredentials = &key.VertexKeyConfig.AuthCredentials
 		dbKey.VertexForceSingleRegion = &key.VertexKeyConfig.ForceSingleRegion
 		dbKey.VertexUseSessionRouting = &key.VertexKeyConfig.UseSessionRouting
+		dbKey.VertexUseNativeStructuredOutput = &key.VertexKeyConfig.UseNativeStructuredOutput
 		wif, err := tables.MarshalVertexAWSWorkloadIdentityJSON(key.VertexKeyConfig.AWSWorkloadIdentity)
 		if err != nil {
 			return tables.TableKey{}, err
 		}
 		dbKey.VertexAWSWorkloadIdentityJSON = wif
+		batchGCS, err := tables.MarshalVertexBatchGCSConfigJSON(key.VertexKeyConfig.BatchGCSConfig)
+		if err != nil {
+			return tables.TableKey{}, err
+		}
+		dbKey.VertexBatchGCSConfigJSON = batchGCS
 	}
 
 	if key.BedrockKeyConfig != nil {
@@ -316,9 +332,11 @@ func (s *RDBConfigStore) UpdateClientConfig(ctx context.Context, config *ClientC
 		RetainContentInObjectStorage:              config.RetainContentInObjectStorage,
 		DisableDBPingsInHealth:                    config.DisableDBPingsInHealth,
 		DumpErrorsInConsoleLogs:                   config.DumpErrorsInConsoleLogs,
+		DisableBifrostUserAgent:                   config.DisableBifrostUserAgent,
 		LogRetentionDays:                          config.LogRetentionDays,
 		EnforceAuthOnInference:                    config.EnforceAuthOnInference,
 		DualCredentialConflictBehavior:            config.DualCredentialConflictBehavior,
+		SafeguardsClassifier:                      config.SafeguardsClassifier,
 		ExtraFieldsPlacement:                      config.ExtraFieldsPlacement,
 		EnforceGovernanceHeader:                   config.EnforceGovernanceHeader,
 		EnforceSCIMAuth:                           config.EnforceSCIMAuth,
@@ -342,6 +360,7 @@ func (s *RDBConfigStore) UpdateClientConfig(ctx context.Context, config *ClientC
 		MCPCodeModeLimits:                         config.MCPCodeModeLimits,
 		MCPOAuthPrivateAllowlist:                  config.MCPOAuthPrivateAllowlist,
 		A2APrivateAllowlist:                       config.A2APrivateAllowlist,
+		MCPOAuthReturnURLAllowlist:                config.MCPOAuthReturnURLAllowlist,
 		MCPToolExecutionTimeout:                   config.MCPToolExecutionTimeout,
 		MCPCodeModeBindingLevel:                   config.MCPCodeModeBindingLevel,
 		MCPToolSyncInterval:                       config.MCPToolSyncInterval,
@@ -349,6 +368,7 @@ func (s *RDBConfigStore) UpdateClientConfig(ctx context.Context, config *ClientC
 		MCPServerMaxProtocolVersion:               config.MCPServerMaxProtocolVersion,
 		MCPDisableAutoToolInject:                  config.MCPDisableAutoToolInject,
 		MCPEnableTempTokenAuth:                    config.MCPEnableTempTokenAuth,
+		MCPLastUserCredential:                     config.MCPLastUserCredential,
 		AsyncJobResultTTL:                         config.AsyncJobResultTTL,
 		RequiredHeaders:                           config.RequiredHeaders,
 		LoggingHeaders:                            config.LoggingHeaders,
@@ -361,9 +381,13 @@ func (s *RDBConfigStore) UpdateClientConfig(ctx context.Context, config *ClientC
 		EntityAccessProfileMode:                   config.EntityAccessProfileMode,
 		HiddenRequestTypes:                        config.HiddenRequestTypes,
 		UsageEstimationTokenizers:                 config.UsageEstimationTokenizers,
+		ObjectStorageTags:                         config.ObjectStorageTags,
 		RoutingChainMaxDepth:                      config.RoutingChainMaxDepth,
 		MCPExternalClientURL:                      mcpExternalURLToString(config.MCPExternalClientURL),
 		MCPClientMetadataURL:                      mcpExternalURLToString(config.MCPClientMetadataURL),
+		MCPOAuthClientName:                        config.MCPOAuthClientName,
+		MCPOAuthClientURI:                         config.MCPOAuthClientURI,
+		MCPOAuthLogoURI:                           config.MCPOAuthLogoURI,
 		SkillsExternalClientURL:                   mcpExternalURLToString(config.SkillsExternalClientURL),
 		A2AStoreRawRequestResponse:                config.A2AStoreRawRequestResponse,
 		A2AExternalClientURL:                      mcpExternalURLToString(config.A2AExternalClientURL),
@@ -595,6 +619,22 @@ func (s *RDBConfigStore) parseGormError(err error) error {
 	return err
 }
 
+// IsRetryableTransactionError reports whether err is a Postgres deadlock (40P01) or serialization
+// failure (40001). Postgres rolls the whole transaction back on either, so the caller can run it again.
+func IsRetryableTransactionError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return pgErr.Code == "40P01" || pgErr.Code == "40001"
+	}
+	// Some drivers and wrappers flatten the error to text.
+	msg := err.Error()
+	return strings.Contains(msg, "SQLSTATE 40P01") || strings.Contains(msg, "SQLSTATE 40001") ||
+		strings.Contains(msg, "deadlock detected")
+}
+
 // UpdateFrameworkConfig updates the framework configuration in the database.
 func (s *RDBConfigStore) UpdateFrameworkConfig(ctx context.Context, config *tables.TableFrameworkConfig) error {
 	// Update the framework configuration
@@ -608,8 +648,14 @@ func (s *RDBConfigStore) UpdateFrameworkConfig(ctx context.Context, config *tabl
 
 // GetFrameworkConfig retrieves the framework configuration from the database.
 func (s *RDBConfigStore) GetFrameworkConfig(ctx context.Context) (*tables.TableFrameworkConfig, error) {
+	return ReadFrameworkConfig(ctx, s.DB())
+}
+
+// ReadFrameworkConfig reads the framework configuration row from db, nil when there is none. The
+// config store and the live store's framework settings kind both read it here.
+func ReadFrameworkConfig(ctx context.Context, db *gorm.DB) (*tables.TableFrameworkConfig, error) {
 	var dbConfig tables.TableFrameworkConfig
-	if err := s.DB().WithContext(ctx).First(&dbConfig).Error; err != nil {
+	if err := db.WithContext(ctx).First(&dbConfig).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, nil
 		}
@@ -641,8 +687,14 @@ func (s *RDBConfigStore) UpsertFeatureFlag(ctx context.Context, id string, enabl
 
 // GetClientConfig retrieves the client configuration from the database.
 func (s *RDBConfigStore) GetClientConfig(ctx context.Context) (*ClientConfig, error) {
+	return ReadClientConfig(ctx, s.DB())
+}
+
+// ReadClientConfig reads the client configuration row from db, nil when there is none. The config
+// store and the live store's client settings kind both read it here.
+func ReadClientConfig(ctx context.Context, db *gorm.DB) (*ClientConfig, error) {
 	var dbConfig tables.TableClientConfig
-	if err := s.DB().WithContext(ctx).First(&dbConfig).Error; err != nil {
+	if err := db.WithContext(ctx).First(&dbConfig).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, nil
 		}
@@ -658,9 +710,11 @@ func (s *RDBConfigStore) GetClientConfig(ctx context.Context) (*ClientConfig, er
 		RetainContentInObjectStorage:   dbConfig.RetainContentInObjectStorage,
 		DisableDBPingsInHealth:         dbConfig.DisableDBPingsInHealth,
 		DumpErrorsInConsoleLogs:        dbConfig.DumpErrorsInConsoleLogs,
+		DisableBifrostUserAgent:        dbConfig.DisableBifrostUserAgent,
 		LogRetentionDays:               dbConfig.LogRetentionDays,
 		EnforceAuthOnInference:         dbConfig.EnforceAuthOnInference,
 		DualCredentialConflictBehavior: dbConfig.DualCredentialConflictBehavior,
+		SafeguardsClassifier:           dbConfig.SafeguardsClassifier,
 		ExtraFieldsPlacement:           dbConfig.ExtraFieldsPlacement,
 		EnforceGovernanceHeader:        dbConfig.EnforceGovernanceHeader,
 		EnforceSCIMAuth:                dbConfig.EnforceSCIMAuth,
@@ -685,6 +739,7 @@ func (s *RDBConfigStore) GetClientConfig(ctx context.Context) (*ClientConfig, er
 		MCPCodeModeLimits:                       dbConfig.MCPCodeModeLimits,
 		MCPOAuthPrivateAllowlist:                dbConfig.MCPOAuthPrivateAllowlist,
 		A2APrivateAllowlist:                     dbConfig.A2APrivateAllowlist,
+		MCPOAuthReturnURLAllowlist:              dbConfig.MCPOAuthReturnURLAllowlist,
 		MCPToolExecutionTimeout:                 dbConfig.MCPToolExecutionTimeout,
 		MCPCodeModeBindingLevel:                 dbConfig.MCPCodeModeBindingLevel,
 		MCPToolSyncInterval:                     dbConfig.MCPToolSyncInterval,
@@ -692,6 +747,7 @@ func (s *RDBConfigStore) GetClientConfig(ctx context.Context) (*ClientConfig, er
 		MCPServerMaxProtocolVersion:             dbConfig.MCPServerMaxProtocolVersion,
 		MCPDisableAutoToolInject:                dbConfig.MCPDisableAutoToolInject,
 		MCPEnableTempTokenAuth:                  dbConfig.MCPEnableTempTokenAuth,
+		MCPLastUserCredential:                   dbConfig.MCPLastUserCredential,
 		AsyncJobResultTTL:                       dbConfig.AsyncJobResultTTL,
 		RequiredHeaders:                         dbConfig.RequiredHeaders,
 		LoggingHeaders:                          dbConfig.LoggingHeaders,
@@ -704,9 +760,13 @@ func (s *RDBConfigStore) GetClientConfig(ctx context.Context) (*ClientConfig, er
 		EntityAccessProfileMode:                 dbConfig.EntityAccessProfileMode,
 		HiddenRequestTypes:                      dbConfig.HiddenRequestTypes,
 		UsageEstimationTokenizers:               dbConfig.UsageEstimationTokenizers,
+		ObjectStorageTags:                       dbConfig.ObjectStorageTags,
 		RoutingChainMaxDepth:                    dbConfig.RoutingChainMaxDepth,
 		MCPExternalClientURL:                    schemas.NewSecretVar(dbConfig.MCPExternalClientURL),
 		MCPClientMetadataURL:                    schemas.NewSecretVar(dbConfig.MCPClientMetadataURL),
+		MCPOAuthClientName:                      dbConfig.MCPOAuthClientName,
+		MCPOAuthClientURI:                       dbConfig.MCPOAuthClientURI,
+		MCPOAuthLogoURI:                         dbConfig.MCPOAuthLogoURI,
 		SkillsExternalClientURL:                 schemas.NewSecretVar(dbConfig.SkillsExternalClientURL),
 		A2AStoreRawRequestResponse:              dbConfig.A2AStoreRawRequestResponse,
 		A2AExternalClientURL:                    schemas.NewSecretVar(dbConfig.A2AExternalClientURL),
@@ -837,11 +897,14 @@ func (s *RDBConfigStore) UpdateProvidersConfig(ctx context.Context, providers ma
 			SendBackRawResponse:      providerConfig.SendBackRawResponse,
 			StoreRawRequestResponse:  providerConfig.StoreRawRequestResponse,
 			IgnoreProviderCost:       providerConfig.IgnoreProviderCost,
+			RawRequestResponseMode:   string(providerConfig.RawRequestResponseMode),
 			CustomProviderConfig:     providerConfig.CustomProviderConfig,
 			OpenAIConfig:             providerConfig.OpenAIConfig,
+			SafeguardsClassifier:     providerConfig.SafeguardsClassifier,
 			PromptCache:              providerConfig.PromptCache,
 			InjectedTools:            providerConfig.InjectedTools,
 			Passthrough:              providerConfig.Passthrough,
+			OnClientDisconnect:       providerConfig.OnClientDisconnect,
 			ConfigHash:               providerConfig.ConfigHash,
 			Status:                   providerConfig.Status,
 			Description:              providerConfig.Description,
@@ -881,37 +944,38 @@ func (s *RDBConfigStore) UpdateProvidersConfig(ctx context.Context, providers ma
 				}
 			}
 			dbKey := tables.TableKey{
-				Provider:               dbProvider.Name,
-				ProviderID:             dbProvider.ID,
-				KeyID:                  key.ID,
-				Name:                   key.Name,
-				Value:                  key.Value,
-				Models:                 key.Models,
-				BlacklistedModels:      key.BlacklistedModels,
-				Weight:                 &key.Weight,
-				Enabled:                key.Enabled,
-				UseForBatchAPI:         key.UseForBatchAPI,
-				UseAnthropicEndpoints:  key.UseAnthropicEndpoints,
-				UseOpenAIEndpoints:     key.UseOpenAIEndpoints,
-				DisableContentLogging:  key.DisableContentLogging,
-				ServiceTier:            key.ServiceTier,
-				AzureKeyConfig:         key.AzureKeyConfig,
-				VertexKeyConfig:        key.VertexKeyConfig,
-				BedrockKeyConfig:       key.BedrockKeyConfig,
-				BedrockMantleKeyConfig: key.BedrockMantleKeyConfig,
-				SageMakerKeyConfig:     key.SageMakerKeyConfig,
-				Aliases:                key.Aliases,
-				VLLMKeyConfig:          key.VLLMKeyConfig,
-				ReplicateKeyConfig:     key.ReplicateKeyConfig,
-				OllamaKeyConfig:        key.OllamaKeyConfig,
-				SGLKeyConfig:           key.SGLKeyConfig,
-				DatabricksKeyConfig:    key.DatabricksKeyConfig,
-				CloudflareKeyConfig:    key.CloudflareKeyConfig,
-				AnthropicKeyConfig:     key.AnthropicKeyConfig,
-				OAuthKeyConfig:         key.OAuthKeyConfig,
-				ConfigHash:             keyHash,
-				Status:                 string(key.Status),
-				Description:            key.Description,
+				Provider:                dbProvider.Name,
+				ProviderID:              dbProvider.ID,
+				KeyID:                   key.ID,
+				Name:                    key.Name,
+				Value:                   key.Value,
+				Models:                  key.Models,
+				BlacklistedModels:       key.BlacklistedModels,
+				Weight:                  &key.Weight,
+				Enabled:                 key.Enabled,
+				UseForBatchAPI:          key.UseForBatchAPI,
+				UseAnthropicEndpoints:   key.UseAnthropicEndpoints,
+				UseOpenAIEndpoints:      key.UseOpenAIEndpoints,
+				DisableContentLogging:   key.DisableContentLogging,
+				ServiceTier:             key.ServiceTier,
+				AzureKeyConfig:          key.AzureKeyConfig,
+				VertexKeyConfig:         key.VertexKeyConfig,
+				BedrockKeyConfig:        key.BedrockKeyConfig,
+				BedrockMantleKeyConfig:  key.BedrockMantleKeyConfig,
+				SageMakerKeyConfig:      key.SageMakerKeyConfig,
+				Aliases:                 key.Aliases,
+				VLLMKeyConfig:           key.VLLMKeyConfig,
+				ReplicateKeyConfig:      key.ReplicateKeyConfig,
+				OllamaKeyConfig:         key.OllamaKeyConfig,
+				SGLKeyConfig:            key.SGLKeyConfig,
+				DatabricksKeyConfig:     key.DatabricksKeyConfig,
+				CloudflareKeyConfig:     key.CloudflareKeyConfig,
+				CoreWeaveForgeKeyConfig: key.CoreWeaveForgeKeyConfig,
+				AnthropicKeyConfig:      key.AnthropicKeyConfig,
+				OAuthKeyConfig:          key.OAuthKeyConfig,
+				ConfigHash:              keyHash,
+				Status:                  string(key.Status),
+				Description:             key.Description,
 			}
 
 			// Handle Azure config
@@ -929,11 +993,17 @@ func (s *RDBConfigStore) UpdateProvidersConfig(ctx context.Context, providers ma
 				dbKey.VertexAuthCredentials = &key.VertexKeyConfig.AuthCredentials
 				dbKey.VertexForceSingleRegion = &key.VertexKeyConfig.ForceSingleRegion
 				dbKey.VertexUseSessionRouting = &key.VertexKeyConfig.UseSessionRouting
+				dbKey.VertexUseNativeStructuredOutput = &key.VertexKeyConfig.UseNativeStructuredOutput
 				wif, err := tables.MarshalVertexAWSWorkloadIdentityJSON(key.VertexKeyConfig.AWSWorkloadIdentity)
 				if err != nil {
 					return err
 				}
 				dbKey.VertexAWSWorkloadIdentityJSON = wif
+				batchGCS, err := tables.MarshalVertexBatchGCSConfigJSON(key.VertexKeyConfig.BatchGCSConfig)
+				if err != nil {
+					return err
+				}
+				dbKey.VertexBatchGCSConfigJSON = batchGCS
 			}
 
 			// Handle Bedrock config
@@ -981,6 +1051,7 @@ func (s *RDBConfigStore) UpdateProvidersConfig(ctx context.Context, providers ma
 				// Update existing key with new data
 				dbKey.ID = existingKey.ID                 // Keep the same database ID
 				dbKey.ProviderID = existingKey.ProviderID // Preserve the existing ProviderID
+				dbKey.Provider = existingKey.Provider     // and the provider name it pairs with, which the live store loads keys by
 				if dbKey.Enabled == nil {
 					dbKey.Enabled = existingKey.Enabled // Keep the stored value unless the file sets enabled
 				}
@@ -999,6 +1070,9 @@ func (s *RDBConfigStore) UpdateProvidersConfig(ctx context.Context, providers ma
 					dbKey.ID = existingKey.ID                 // Keep the same database ID
 					dbKey.KeyID = existingKey.KeyID           // Preserve original KeyID
 					dbKey.ProviderID = existingKey.ProviderID // Preserve the existing ProviderID
+					// Keep the provider name paired with ProviderID: key names are unique across providers, so a
+					// row found by name can belong to another provider, and the live store loads keys by this column.
+					dbKey.Provider = existingKey.Provider
 					if dbKey.Enabled == nil {
 						dbKey.Enabled = existingKey.Enabled // Keep the stored value unless the file sets enabled
 					}
@@ -1114,11 +1188,14 @@ func (s *RDBConfigStore) UpdateProvider(ctx context.Context, provider schemas.Mo
 	dbProvider.SendBackRawResponse = configCopy.SendBackRawResponse
 	dbProvider.StoreRawRequestResponse = configCopy.StoreRawRequestResponse
 	dbProvider.IgnoreProviderCost = configCopy.IgnoreProviderCost
+	dbProvider.RawRequestResponseMode = string(configCopy.RawRequestResponseMode)
 	dbProvider.CustomProviderConfig = configCopy.CustomProviderConfig
 	dbProvider.OpenAIConfig = configCopy.OpenAIConfig
+	dbProvider.SafeguardsClassifier = configCopy.SafeguardsClassifier
 	dbProvider.PromptCache = configCopy.PromptCache
 	dbProvider.InjectedTools = configCopy.InjectedTools
 	dbProvider.Passthrough = configCopy.Passthrough
+	dbProvider.OnClientDisconnect = configCopy.OnClientDisconnect
 	if err := txDB.WithContext(ctx).Save(&dbProvider).Error; err != nil {
 		return s.parseGormError(err)
 	}
@@ -1151,11 +1228,14 @@ func (s *RDBConfigStore) AddProvider(ctx context.Context, provider schemas.Model
 		SendBackRawResponse:      configCopy.SendBackRawResponse,
 		StoreRawRequestResponse:  configCopy.StoreRawRequestResponse,
 		IgnoreProviderCost:       configCopy.IgnoreProviderCost,
+		RawRequestResponseMode:   string(configCopy.RawRequestResponseMode),
 		CustomProviderConfig:     configCopy.CustomProviderConfig,
 		OpenAIConfig:             configCopy.OpenAIConfig,
+		SafeguardsClassifier:     configCopy.SafeguardsClassifier,
 		PromptCache:              configCopy.PromptCache,
 		InjectedTools:            configCopy.InjectedTools,
 		Passthrough:              configCopy.Passthrough,
+		OnClientDisconnect:       configCopy.OnClientDisconnect,
 		ConfigHash:               configCopy.ConfigHash,
 	}
 	// Create the provider
@@ -1265,11 +1345,14 @@ func ProviderConfigFromTable(dbProvider *tables.TableProvider) ProviderConfig {
 		SendBackRawResponse:      dbProvider.SendBackRawResponse,
 		StoreRawRequestResponse:  dbProvider.StoreRawRequestResponse,
 		IgnoreProviderCost:       dbProvider.IgnoreProviderCost,
+		RawRequestResponseMode:   schemas.RawRequestResponseMode(dbProvider.RawRequestResponseMode),
 		CustomProviderConfig:     dbProvider.CustomProviderConfig,
 		OpenAIConfig:             dbProvider.OpenAIConfig,
+		SafeguardsClassifier:     dbProvider.SafeguardsClassifier,
 		PromptCache:              dbProvider.PromptCache,
 		InjectedTools:            dbProvider.InjectedTools,
 		Passthrough:              dbProvider.Passthrough,
+		OnClientDisconnect:       dbProvider.OnClientDisconnect,
 		ConfigHash:               dbProvider.ConfigHash,
 		Status:                   dbProvider.Status,
 		Description:              dbProvider.Description,
@@ -1526,7 +1609,7 @@ func (s *RDBConfigStore) UpdateStatus(ctx context.Context, provider schemas.Mode
 }
 
 // GetMCPConfig retrieves the global MCP settings from the database. The clients themselves are
-// read with GetMCPClientConfigs.
+// read with GetMCPClients.
 func (s *RDBConfigStore) GetMCPConfig(ctx context.Context) (*schemas.MCPConfig, error) {
 	var clientConfig tables.TableClientConfig
 	if err := s.DB().WithContext(ctx).First(&clientConfig).Error; err != nil {
@@ -1535,8 +1618,8 @@ func (s *RDBConfigStore) GetMCPConfig(ctx context.Context) (*schemas.MCPConfig, 
 			// This will never happen, but just in case.
 			return &schemas.MCPConfig{
 				ToolManagerConfig: &schemas.MCPToolManagerConfig{
-					ToolExecutionTimeout: schemas.Duration(30 * time.Second), // default from TableClientConfig
-					MaxAgentDepth:        10,                                 // default from TableClientConfig
+					ToolExecutionTimeout: schemas.Duration(schemas.DefaultToolExecutionTimeout), // default from TableClientConfig
+					MaxAgentDepth:        10,                                                    // default from TableClientConfig
 				},
 			}, nil
 		}
@@ -1564,29 +1647,26 @@ func (s *RDBConfigStore) GetMCPConfig(ctx context.Context) (*schemas.MCPConfig, 
 	}, nil
 }
 
-// GetMCPClientConfigs retrieves every stored MCP client's configuration, in the order the
-// clients were created.
-func (s *RDBConfigStore) GetMCPClientConfigs(ctx context.Context) ([]*schemas.MCPClientConfig, error) {
+// GetMCPClients retrieves every stored MCP client row, in the order the clients were created.
+func (s *RDBConfigStore) GetMCPClients(ctx context.Context) ([]tables.TableMCPClient, error) {
 	var rows []tables.TableMCPClient
 	if err := s.DB().WithContext(ctx).Order("id").Find(&rows).Error; err != nil {
 		return nil, err
 	}
-	out := make([]*schemas.MCPClientConfig, 0, len(rows))
-	for i := range rows {
-		config := MCPClientConfigFromTable(&rows[i])
-		out = append(out, &config)
-	}
-	return out, nil
+	return rows, nil
 }
 
-// MCPClientConfigFromTable builds an MCP client's runtime configuration from its stored row.
+// MCPClientConfigFromTable builds an MCP client's runtime configuration from its stored row. The
+// configuration has no field for what the client discovered; MCPDiscoveryFromTable reads that.
 func MCPClientConfigFromTable(dbClient *tables.TableMCPClient) schemas.MCPClientConfig {
 	return schemas.MCPClientConfig{
 		ID:                     dbClient.ClientID,
 		Name:                   dbClient.Name,
+		Description:            dbClient.Description,
 		EndpointSlug:           dbClient.EndpointSlug,
 		IsCodeModeClient:       dbClient.IsCodeModeClient,
 		ServerTypeOnSlug:       dbClient.ServerTypeOnSlug,
+		LastUserCredential:     dbClient.LastUserCredential,
 		ConnectionType:         schemas.MCPConnectionType(dbClient.ConnectionType),
 		ConnectionString:       dbClient.ConnectionString,
 		StdioConfig:            dbClient.StdioConfig,
@@ -1611,8 +1691,6 @@ func MCPClientConfigFromTable(dbClient *tables.TableMCPClient) schemas.MCPClient
 		AllowByDefault:         dbClient.AllowByDefault,
 		Disabled:               dbClient.Disabled,
 		ToolPricing:            dbClient.ToolPricing,
-		DiscoveredTools:        dbClient.DiscoveredTools,
-		DiscoveredInstructions: dbClient.DiscoveredInstructions,
 		PerUserHeaderKeys:      dbClient.PerUserHeaderKeys,
 		TokenExchange:          dbClient.TokenExchange,
 		ClientCredentials:      dbClient.ClientCredentials,
@@ -1624,10 +1702,19 @@ func MCPClientConfigFromTable(dbClient *tables.TableMCPClient) schemas.MCPClient
 		// reads as "changed" and re-syncs every client on every boot,
 		// clobbering server-side auth state.
 		ConfigHash: dbClient.ConfigHash,
+	}
+}
 
-		DiscoveredResources:         dbClient.DiscoveredResources,
-		DiscoveredResourceTemplates: dbClient.DiscoveredResourceTemplates,
-		DiscoveredPrompts:           dbClient.DiscoveredPrompts,
+// MCPDiscoveryFromTable builds the discovery an MCP client's stored row holds: its tools,
+// instructions, resources, resource templates and prompts, sharing the row's maps and slices.
+// Never nil; DiscoveredAt is zero, since the row does not record when the upstream answered.
+func MCPDiscoveryFromTable(row *tables.TableMCPClient) *schemas.MCPDiscovery {
+	return &schemas.MCPDiscovery{
+		Tools:             row.DiscoveredTools,
+		Instructions:      row.DiscoveredInstructions,
+		Resources:         row.DiscoveredResources,
+		ResourceTemplates: row.DiscoveredResourceTemplates,
+		Prompts:           row.DiscoveredPrompts,
 	}
 }
 
@@ -2015,6 +2102,7 @@ func (s *RDBConfigStore) GetProtectedMCPLibrarySlugs(ctx context.Context) ([]str
 	return slugs, nil
 }
 
+// GetMCPClientByID retrieves an MCP client's stored row by its client ID.
 func (s *RDBConfigStore) GetMCPClientByID(ctx context.Context, id string) (*tables.TableMCPClient, error) {
 	var mcpClient tables.TableMCPClient
 	if err := s.DB().WithContext(ctx).Where("client_id = ?", id).First(&mcpClient).Error; err != nil {
@@ -2024,58 +2112,6 @@ func (s *RDBConfigStore) GetMCPClientByID(ctx context.Context, id string) (*tabl
 		return nil, err
 	}
 	return &mcpClient, nil
-}
-
-// GetMCPClientConfigByID retrieves an MCP client by ID and converts it to a schemas.MCPClientConfig.
-// Unlike GetMCPClientByID, this includes DiscoveredTools.
-func (s *RDBConfigStore) GetMCPClientConfigByID(ctx context.Context, id string) (*schemas.MCPClientConfig, error) {
-	dbClient, err := s.GetMCPClientByID(ctx, id)
-	if err != nil {
-		return nil, err
-	}
-	return &schemas.MCPClientConfig{
-		ID:                     dbClient.ClientID,
-		Name:                   dbClient.Name,
-		EndpointSlug:           dbClient.EndpointSlug,
-		IsCodeModeClient:       dbClient.IsCodeModeClient,
-		ServerTypeOnSlug:       dbClient.ServerTypeOnSlug,
-		ConnectionType:         schemas.MCPConnectionType(dbClient.ConnectionType),
-		ConnectionString:       dbClient.ConnectionString,
-		StdioConfig:            dbClient.StdioConfig,
-		TLSConfig:              dbClient.TLSConfig,
-		AuthType:               schemas.MCPAuthType(dbClient.AuthType),
-		OauthConfigID:          dbClient.OauthConfigID,
-		ToolsToExecute:         dbClient.ToolsToExecute,
-		ToolsToAutoExecute:     dbClient.ToolsToAutoExecute,
-		PromptsToExpose:        dbClient.PromptsToExpose,
-		ResourcesToExpose:      dbClient.ResourcesToExpose,
-		Headers:                dbClient.Headers,
-		AllowedExtraHeaders:    dbClient.AllowedExtraHeaders,
-		IsPingAvailable:        dbClient.IsPingAvailable,
-		NeedsSessionStickiness: dbClient.NeedsSessionStickiness,
-		RequirePublicTarget:    dbClient.RequirePublicTarget,
-		PerUserDiscovery:       dbClient.PerUserDiscovery,
-		PendingVerification:    dbClient.AwaitsAdminVerification(),
-		ToolSyncInterval:       time.Duration(dbClient.ToolSyncInterval) * time.Second,
-		MaxProtocolVersion:     dbClient.MaxProtocolVersion,
-		ToolExecutionTimeout:   time.Duration(dbClient.ToolExecutionTimeout) * time.Second,
-		MaxInstructionsLength:  dbClient.MaxInstructionsLength,
-		AllowByDefault:         dbClient.AllowByDefault,
-		Disabled:               dbClient.Disabled,
-		ToolPricing:            dbClient.ToolPricing,
-		DiscoveredTools:        dbClient.DiscoveredTools,
-		DiscoveredInstructions: dbClient.DiscoveredInstructions,
-		PerUserHeaderKeys:      dbClient.PerUserHeaderKeys,
-		TokenExchange:          dbClient.TokenExchange,
-		ClientCredentials:      dbClient.ClientCredentials,
-		AWSSigV4:               dbClient.AWSSigV4,
-		PendingOAuthConfig:     dbClient.PendingOAuthConfig,
-		OpenAPIConfig:          dbClient.OpenAPIConfig,
-
-		DiscoveredResources:         dbClient.DiscoveredResources,
-		DiscoveredResourceTemplates: dbClient.DiscoveredResourceTemplates,
-		DiscoveredPrompts:           dbClient.DiscoveredPrompts,
-	}, nil
 }
 
 // GetMCPClientByName retrieves an MCP client by name from the database.
@@ -2202,8 +2238,11 @@ func (s *RDBConfigStore) ClearMCPClientPendingVerification(ctx context.Context, 
 	return nil
 }
 
-// CreateMCPClientConfig creates a new MCP client configuration in the database.
-func (s *RDBConfigStore) CreateMCPClientConfig(ctx context.Context, clientConfig *schemas.MCPClientConfig) error {
+// CreateMCPClientConfig creates a new MCP client configuration in the database. discovery, what
+// verifying the client found, is stored on the same row in the same insert; nil stores none. Its
+// tools are stored as given, so a verification that found no tools stores an empty tool list,
+// which the row reads back as verified.
+func (s *RDBConfigStore) CreateMCPClientConfig(ctx context.Context, clientConfig *schemas.MCPClientConfig, discovery *schemas.MCPDiscovery) error {
 	// Derive the slug (caller's, else name) and reject a cross-entity collision. Immutable after create.
 	// Checked before the transaction so the read isn't on the write connection (matters for SQLite tests).
 	base := clientConfig.EndpointSlug
@@ -2240,9 +2279,11 @@ func (s *RDBConfigStore) CreateMCPClientConfig(ctx context.Context, clientConfig
 		dbClient := tables.TableMCPClient{
 			ClientID:               clientConfigCopy.ID,
 			Name:                   clientConfigCopy.Name,
+			Description:            clientConfigCopy.Description,
 			EndpointSlug:           endpointSlug,
 			IsCodeModeClient:       clientConfigCopy.IsCodeModeClient,
 			ServerTypeOnSlug:       clientConfigCopy.ServerTypeOnSlug,
+			LastUserCredential:     clientConfigCopy.LastUserCredential,
 			ConnectionType:         string(clientConfigCopy.ConnectionType),
 			ConnectionString:       clientConfigCopy.ConnectionString,
 			StdioConfig:            clientConfigCopy.StdioConfig,
@@ -2266,9 +2307,6 @@ func (s *RDBConfigStore) CreateMCPClientConfig(ctx context.Context, clientConfig
 			ToolExecutionTimeout:  toolExecutionTimeoutSec,
 			MaxInstructionsLength: clientConfigCopy.MaxInstructionsLength,
 			AllowByDefault:        clientConfigCopy.AllowByDefault,
-			// DiscoveredTools has json:"-" so deepCopy loses it; use original clientConfig
-			DiscoveredTools:        clientConfig.DiscoveredTools,
-			DiscoveredInstructions: clientConfig.DiscoveredInstructions,
 			// PerUserHeaderKeys is the admin-declared schema for
 			// MCPAuthTypePerUserHeaders. Without this copy the BeforeSave
 			// hook persists an empty column, and on restart AddClient's
@@ -2289,10 +2327,13 @@ func (s *RDBConfigStore) CreateMCPClientConfig(ctx context.Context, clientConfig
 			// config-file clients so the next boot's reconciliation sees
 			// the row as in-sync instead of re-writing it.
 			ConfigHash: clientConfig.ConfigHash,
-
-			DiscoveredResources:         clientConfig.DiscoveredResources,
-			DiscoveredResourceTemplates: clientConfig.DiscoveredResourceTemplates,
-			DiscoveredPrompts:           clientConfig.DiscoveredPrompts,
+		}
+		if discovery != nil {
+			dbClient.DiscoveredTools = discovery.Tools
+			dbClient.DiscoveredInstructions = discovery.Instructions
+			dbClient.DiscoveredResources = discovery.Resources
+			dbClient.DiscoveredResourceTemplates = discovery.ResourceTemplates
+			dbClient.DiscoveredPrompts = discovery.Prompts
 		}
 		if err := tx.WithContext(ctx).Create(&dbClient).Error; err != nil {
 			return s.parseGormError(err)
@@ -2448,7 +2489,7 @@ func (s *RDBConfigStore) UpdateMCPClientConfig(ctx context.Context, id string, c
 		// path that bypasses GORM hooks for the other virtual fields.
 		perUserHeaderKeysJSON := ""
 		if clientConfig.PerUserHeaderKeys != nil {
-			data, marshalErr := json.Marshal(clientConfig.PerUserHeaderKeys)
+			data, marshalErr := json.Marshal(mcputils.CanonicalizeHeaderKeys(clientConfig.PerUserHeaderKeys))
 			if marshalErr != nil {
 				return fmt.Errorf("failed to marshal per_user_header_keys: %w", marshalErr)
 			}
@@ -2478,8 +2519,10 @@ func (s *RDBConfigStore) UpdateMCPClientConfig(ctx context.Context, id string, c
 
 		updates := map[string]interface{}{
 			"name":                       clientConfigCopy.Name,
+			"description":                clientConfigCopy.Description,
 			"is_code_mode_client":        clientConfigCopy.IsCodeModeClient,
 			"server_type_on_slug":        clientConfigCopy.ServerTypeOnSlug,
+			"last_user_credential":       clientConfigCopy.LastUserCredential,
 			"tools_to_execute_json":      string(toolsToExecuteJSON),
 			"tools_to_auto_execute_json": string(toolsToAutoExecuteJSON),
 			"prompts_to_expose_json":     promptsToExposeJSON,
@@ -2666,9 +2709,11 @@ func (s *RDBConfigStore) UpdateMCPClientConfig(ctx context.Context, id string, c
 	})
 }
 
-// DeleteMCPClientConfig deletes an MCP client configuration from the database.
-func (s *RDBConfigStore) DeleteMCPClientConfig(ctx context.Context, id string) error {
-	return s.DB().Transaction(func(tx *gorm.DB) error {
+// DeleteMCPClientConfig deletes an MCP client with the virtual key grants, credentials and
+// discoveries that name it, in tx when one is given, so a caller can delete its own rows naming the
+// client in the same transaction.
+func (s *RDBConfigStore) DeleteMCPClientConfig(ctx context.Context, id string, tx ...*gorm.DB) error {
+	deleteClient := func(tx *gorm.DB) error {
 		// Find existing client
 		var existingClient tables.TableMCPClient
 		if err := dbForUpdate(tx.WithContext(ctx)).Where("client_id = ?", id).First(&existingClient).Error; err != nil {
@@ -2741,7 +2786,11 @@ func (s *RDBConfigStore) DeleteMCPClientConfig(ctx context.Context, id string) e
 		// which is why each needed its own explicit delete rather than
 		// relying on cascades.
 		return tx.WithContext(ctx).Delete(&existingClient).Error
-	})
+	}
+	if len(tx) > 0 {
+		return deleteClient(tx[0])
+	}
+	return s.DB().Transaction(deleteClient)
 }
 
 // GetVectorStoreConfig retrieves the vector store configuration from the database.
@@ -2897,6 +2946,8 @@ var pricingSyncUpdateColumns = []string{
 	"output_cost_per_token_ultrafast",
 	"input_cost_per_token_flex",
 	"output_cost_per_token_flex",
+	"input_cost_per_token_deferred",
+	"output_cost_per_token_deferred",
 	"input_cost_per_token_fast",
 	"output_cost_per_token_fast",
 	"input_cost_per_character",
@@ -2917,6 +2968,8 @@ var pricingSyncUpdateColumns = []string{
 	"input_cost_per_token_above_200k_tokens_priority",
 	"output_cost_per_token_above_200k_tokens",
 	"output_cost_per_token_above_200k_tokens_priority",
+	"input_cost_per_token_above_200k_tokens_deferred",
+	"output_cost_per_token_above_200k_tokens_deferred",
 	// Costs - 272k Tier
 	"input_cost_per_token_above_272k_tokens",
 	"input_cost_per_token_above_272k_tokens_priority",
@@ -2941,6 +2994,8 @@ var pricingSyncUpdateColumns = []string{
 	"cache_read_input_token_cost_priority",
 	"cache_read_input_token_cost_ultrafast",
 	"cache_read_input_token_cost_flex",
+	"cache_read_input_token_cost_deferred",
+	"cache_read_input_token_cost_above_200k_tokens_deferred",
 	"cache_read_input_image_token_cost",
 	"cache_read_input_token_cost_above_272k_tokens",
 	"cache_read_input_token_cost_above_272k_tokens_priority",
@@ -2965,6 +3020,8 @@ var pricingSyncUpdateColumns = []string{
 	"cache_creation_input_token_cost_above_12hr_above_272k_ultrafast",
 	"cache_read_input_token_cost_fast",
 	"inference_geo_us_multiplier",
+	"regional_processing_uplift_multiplier_us",
+	"regional_processing_uplift_multiplier_eu",
 	// Costs - Image
 	"input_cost_per_image",
 	"input_cost_per_pixel",
@@ -3019,6 +3076,8 @@ var pricingSyncUpdateColumns = []string{
 	"output_cost_per_standard_speech_audio_token_voice_live",
 	"input_cost_per_custom_speech_audio_token_voice_live",
 	"output_cost_per_custom_speech_audio_token_voice_live",
+	"output_cost_per_avatar_second",
+	"output_cost_per_custom_avatar_second",
 	"output_cost_per_video_per_second_480p",
 	"output_cost_per_video_per_second_720p",
 	"output_cost_per_video_per_second_1024p",
@@ -3320,6 +3379,27 @@ func (s *RDBConfigStore) GetDatasheetOverrides(ctx context.Context) ([]tables.Ta
 func (s *RDBConfigStore) GetDatasheetOverrideByID(ctx context.Context, id string) (*tables.TableDatasheetOverride, error) {
 	var row tables.TableDatasheetOverride
 	if err := s.DB().WithContext(ctx).First(&row, "id = ?", id).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	return &row, nil
+}
+
+// GetDatasheetOverrideByTarget returns the stored override whose provider, model and mode match
+// the given ones ignoring case, the oldest when case variants of one target are stored (the one
+// the model catalog applies), or ErrNotFound. It reads through tx when one is given, so a save
+// can take the stored row's spelling and config hash inside its own transaction.
+func (s *RDBConfigStore) GetDatasheetOverrideByTarget(ctx context.Context, provider, model, mode string, tx ...*gorm.DB) (*tables.TableDatasheetOverride, error) {
+	db := s.DB()
+	if len(tx) > 0 {
+		db = tx[0]
+	}
+	var row tables.TableDatasheetOverride
+	if err := db.WithContext(ctx).
+		Where("LOWER(provider) = ? AND LOWER(model) = ? AND LOWER(mode) = ?", strings.ToLower(provider), strings.ToLower(model), strings.ToLower(mode)).
+		Order("created_at ASC, id ASC").Take(&row).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, ErrNotFound
 		}
@@ -3811,7 +3891,7 @@ func preloadVirtualKeyBaseRelations(db *gorm.DB) *gorm.DB {
 		Preload("MCPConfigs").
 		Preload("MCPConfigs.MCPClient").
 		Preload("AgentGrants").
-		Preload("RelayGrants")
+		Preload("RelayConfigs")
 }
 
 // preloadVirtualKeyDetailRelations preloads the detail relationships for a virtual key.
@@ -3958,7 +4038,11 @@ func (s *RDBConfigStore) getVirtualKeysPage(ctx context.Context, limit int, last
 // 65535 bind-parameter limit. A single un-paginated Find with these preloads
 // fails once the key count exceeds ~65535 ("extended protocol limited to 65535
 // parameters"). Mirrors GetVirtualKeys, which is paginated for the same reason.
-func (s *RDBConfigStore) getGovernanceConfigVirtualKeys(ctx context.Context) ([]tables.TableVirtualKey, error) {
+func (s *RDBConfigStore) getGovernanceConfigVirtualKeys(ctx context.Context, tx ...*gorm.DB) ([]tables.TableVirtualKey, error) {
+	db := s.DB()
+	if len(tx) > 0 && tx[0] != nil {
+		db = tx[0]
+	}
 	var allVirtualKeys []tables.TableVirtualKey
 	var lastCreatedAt time.Time
 	var lastID string
@@ -3966,7 +4050,7 @@ func (s *RDBConfigStore) getGovernanceConfigVirtualKeys(ctx context.Context) ([]
 
 	for {
 		var page []tables.TableVirtualKey
-		query := s.DB().WithContext(ctx).
+		query := db.WithContext(ctx).
 			Preload("ProviderConfigs").
 			Preload("ProviderConfigs.Keys", func(db *gorm.DB) *gorm.DB {
 				return db.Select("id, name, key_id, models_json, provider")
@@ -4012,7 +4096,7 @@ func VirtualKeySearchTerm(search string) string {
 // alone knows about) without restating these three.
 //
 // Subqueries rather than joins: a join against teams/customers would multiply
-// rows and collide with the budget_spent sort join. The subqueries go through
+// rows. The subqueries go through
 // Model() so GORM's soft-delete scope applies and a deleted team cannot
 // resurrect its keys into the results.
 func VirtualKeySearchConditions(db *gorm.DB, search string) *gorm.DB {
@@ -4171,6 +4255,9 @@ func (s *RDBConfigStore) getVirtualKeysWindow(ctx context.Context, db *gorm.DB, 
 	if err != nil {
 		return nil, 0, err
 	}
+	if len(params.IDs) > 0 {
+		baseQuery = baseQuery.Where(queryscope.InStrings(db, "governance_virtual_keys.id", params.IDs))
+	}
 
 	// Get total count before pagination
 	var totalCount int64
@@ -4188,8 +4275,6 @@ func (s *RDBConfigStore) getVirtualKeysWindow(ctx context.Context, db *gorm.DB, 
 		switch params.SortBy {
 		case "name":
 			orderClause = fmt.Sprintf("governance_virtual_keys.name %s, governance_virtual_keys.id ASC", dir)
-		case "budget_spent":
-			orderClause = fmt.Sprintf("COALESCE(vk_budget_totals.total_usage, 0) %s, governance_virtual_keys.id ASC", dir)
 		case "created_at":
 			orderClause = fmt.Sprintf("governance_virtual_keys.created_at %s, governance_virtual_keys.id ASC", dir)
 		case "status":
@@ -4198,16 +4283,9 @@ func (s *RDBConfigStore) getVirtualKeysWindow(ctx context.Context, db *gorm.DB, 
 	}
 
 	// Fetch with preloads and pagination
-	query := preloadVirtualKeyBaseRelations(baseQuery)
-	if params.SortBy == "budget_spent" {
-		// A virtual key can have multiple budgets (different reset intervals); take MAX so the
-		// highest-spending budget drives the sort without duplicating rows.
-		query = query.Joins(`LEFT JOIN (
-			SELECT virtual_key_id, MAX(current_usage) AS total_usage
-			FROM governance_budgets
-			WHERE virtual_key_id IS NOT NULL
-			GROUP BY virtual_key_id
-		) AS vk_budget_totals ON vk_budget_totals.virtual_key_id = governance_virtual_keys.id`)
+	query := baseQuery
+	if !params.SkipRelations {
+		query = preloadVirtualKeyBaseRelations(baseQuery)
 	}
 	// Load the requested window in chunks of at most virtualKeyInternalPageSize.
 	// Each preload (ProviderConfigs.Budgets, ProviderConfigs.Keys, ...) binds one
@@ -4377,6 +4455,10 @@ func (s *RDBConfigStore) UpdateVirtualKey(ctx context.Context, virtualKey *table
 		}
 	} else {
 		virtualKey.ID = existing.ID
+		// An omitted state preserves the effective state of the locked row.
+		if virtualKey.IsActive == nil {
+			virtualKey.IsActive = schemas.Ptr(existing.IsActiveValue())
+		}
 		// Rotation grace-period state travels with the row: unless the caller is
 		// itself performing a rotation (RotatedAt set), preserve the stored
 		// previous-value fields so a plain update cannot wipe an in-flight grace
@@ -4414,6 +4496,61 @@ func (s *RDBConfigStore) UpdateVirtualKey(ctx context.Context, virtualKey *table
 		}
 	}
 	return nil
+}
+
+// virtualKeyRotationColumns are the columns a rotation owns. RotateVirtualKeyValue writes
+// these and nothing else.
+var virtualKeyRotationColumns = []string{"value", "value_hash", "encryption_status", "previous_value", "previous_value_hash", "previous_value_expires_at", "rotated_at", "updated_at"}
+
+// RotateVirtualKeyValue replaces the key's value with newValue. It reads the row under the
+// row lock and writes only virtualKeyRotationColumns, so every other column keeps what is
+// stored: an update that committed after the caller read the key (is_active switched off,
+// a new owner, a new expiry) is not written back from a stale copy. The retired value is
+// the one stored at that moment; with a cooldown it keeps authenticating until
+// now+cooldown, and without one the grace state is cleared. It returns the row as stored,
+// with its values in plain text.
+func (s *RDBConfigStore) RotateVirtualKeyValue(ctx context.Context, id string, newValue string, cooldown time.Duration, tx ...*gorm.DB) (*tables.TableVirtualKey, error) {
+	if len(tx) == 0 {
+		var rotated *tables.TableVirtualKey
+		err := s.DB().WithContext(ctx).Transaction(func(transaction *gorm.DB) error {
+			var err error
+			rotated, err = s.RotateVirtualKeyValue(ctx, id, newValue, cooldown, transaction)
+			return err
+		})
+		if err != nil {
+			return nil, err
+		}
+		return rotated, nil
+	}
+	txDB := tx[0]
+
+	var vk tables.TableVirtualKey
+	if err := dbForUpdate(txDB.WithContext(ctx)).First(&vk, "id = ?", id).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrNotFound
+		}
+		return nil, s.parseGormError(err)
+	}
+	oldValue := vk.Value.GetValue()
+	if newValue == "" || newValue == oldValue {
+		return nil, fmt.Errorf("virtual key %s: the new value must be set and differ from the current one", id)
+	}
+	now := time.Now().UTC()
+	vk.Value = *schemas.NewSecretVar(newValue)
+	vk.RotatedAt = &now
+	if cooldown > 0 {
+		vk.PreviousValue = *schemas.NewSecretVar(oldValue)
+		expiresAt := now.Add(cooldown)
+		vk.PreviousValueExpiresAt = &expiresAt
+	} else {
+		vk.ClearPreviousValue()
+	}
+	stored := vk // BeforeSave encrypts the values in place
+	if err := txDB.WithContext(ctx).Select(virtualKeyRotationColumns).Updates(&stored).Error; err != nil {
+		return nil, s.parseGormError(err)
+	}
+	vk.ValueHash, vk.PreviousValueHash, vk.EncryptionStatus, vk.UpdatedAt = stored.ValueHash, stored.PreviousValueHash, stored.EncryptionStatus, stored.UpdatedAt
+	return &vk, nil
 }
 
 // GetKeysByIDs retrieves multiple keys by their IDs
@@ -4497,7 +4634,8 @@ func (s *RDBConfigStore) DeleteVirtualKey(ctx context.Context, id string, tx ...
 		})
 		for _, pc := range virtualKey.ProviderConfigs {
 			// Delete the keys join table entries
-			if err := txDB.WithContext(ctx).Exec("DELETE FROM governance_virtual_key_provider_config_keys WHERE table_virtual_key_provider_config_id = ?", pc.ID).Error; err != nil {
+			if err := txDB.WithContext(ctx).Where("table_virtual_key_provider_config_id = ?", pc.ID).
+				Delete(&tables.TableVirtualKeyProviderConfigKey{}).Error; err != nil {
 				return err
 			}
 			// Delete budgets owned by this provider config
@@ -4617,10 +4755,15 @@ func (s *RDBConfigStore) DeleteVirtualKey(ctx context.Context, id string, tx ...
 	return nil
 }
 
-// GetVirtualKeyProviderConfigs retrieves all virtual key provider configs from the database.
-func (s *RDBConfigStore) GetVirtualKeyProviderConfigs(ctx context.Context, virtualKeyID string) ([]tables.TableVirtualKeyProviderConfig, error) {
+// GetVirtualKeyProviderConfigs retrieves all virtual key provider configs from the database, through tx
+// when one is given.
+func (s *RDBConfigStore) GetVirtualKeyProviderConfigs(ctx context.Context, virtualKeyID string, tx ...*gorm.DB) ([]tables.TableVirtualKeyProviderConfig, error) {
+	db := s.DB()
+	if len(tx) > 0 && tx[0] != nil {
+		db = tx[0]
+	}
 	var virtualKey tables.TableVirtualKey
-	if err := s.DB().WithContext(ctx).First(&virtualKey, "id = ?", virtualKeyID).Error; err != nil {
+	if err := db.WithContext(ctx).First(&virtualKey, "id = ?", virtualKeyID).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return []tables.TableVirtualKeyProviderConfig{}, nil
 		}
@@ -4630,7 +4773,7 @@ func (s *RDBConfigStore) GetVirtualKeyProviderConfigs(ctx context.Context, virtu
 		return nil, nil
 	}
 	var providerConfigs []tables.TableVirtualKeyProviderConfig
-	if err := s.DB().WithContext(ctx).Where("virtual_key_id = ?", virtualKey.ID).Find(&providerConfigs).Error; err != nil {
+	if err := db.WithContext(ctx).Where("virtual_key_id = ?", virtualKey.ID).Find(&providerConfigs).Error; err != nil {
 		return nil, err
 	}
 	return providerConfigs, nil
@@ -5025,7 +5168,8 @@ func (s *RDBConfigStore) DeleteVirtualKeyProviderConfig(ctx context.Context, id 
 		}
 		return err
 	}
-	if err := txDB.WithContext(ctx).Exec("DELETE FROM governance_virtual_key_provider_config_keys WHERE table_virtual_key_provider_config_id = ?", id).Error; err != nil {
+	if err := txDB.WithContext(ctx).Where("table_virtual_key_provider_config_id = ?", id).
+		Delete(&tables.TableVirtualKeyProviderConfigKey{}).Error; err != nil {
 		return err
 	}
 	// Store the rate limit ID before deleting
@@ -5047,10 +5191,15 @@ func (s *RDBConfigStore) DeleteVirtualKeyProviderConfig(ctx context.Context, id 
 	return nil
 }
 
-// GetVirtualKeyMCPConfigs retrieves all virtual key MCP configs from the database.
-func (s *RDBConfigStore) GetVirtualKeyMCPConfigs(ctx context.Context, virtualKeyID string) ([]tables.TableVirtualKeyMCPConfig, error) {
+// GetVirtualKeyMCPConfigs retrieves all virtual key MCP configs from the database, through tx when one
+// is given.
+func (s *RDBConfigStore) GetVirtualKeyMCPConfigs(ctx context.Context, virtualKeyID string, tx ...*gorm.DB) ([]tables.TableVirtualKeyMCPConfig, error) {
+	db := s.DB()
+	if len(tx) > 0 && tx[0] != nil {
+		db = tx[0]
+	}
 	var virtualKey tables.TableVirtualKey
-	if err := s.DB().WithContext(ctx).First(&virtualKey, "id = ?", virtualKeyID).Error; err != nil {
+	if err := db.WithContext(ctx).First(&virtualKey, "id = ?", virtualKeyID).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return []tables.TableVirtualKeyMCPConfig{}, nil
 		}
@@ -5060,7 +5209,7 @@ func (s *RDBConfigStore) GetVirtualKeyMCPConfigs(ctx context.Context, virtualKey
 		return nil, nil
 	}
 	var mcpConfigs []tables.TableVirtualKeyMCPConfig
-	if err := s.DB().WithContext(ctx).Preload("MCPClient").Where("virtual_key_id = ?", virtualKey.ID).Find(&mcpConfigs).Error; err != nil {
+	if err := db.WithContext(ctx).Preload("MCPClient").Where("virtual_key_id = ?", virtualKey.ID).Find(&mcpConfigs).Error; err != nil {
 		return nil, err
 	}
 	return mcpConfigs, nil
@@ -5226,13 +5375,20 @@ func (s *RDBConfigStore) SetVirtualMCPConfigIssues(ctx context.Context, id uint,
 }
 
 // DeleteVirtualMCP removes a Virtual MCP and its VK assignments (explicit, so it holds on any DB
-// regardless of FK cascade support).
+// regardless of FK cascade support), ErrNotFound when it does not exist.
 func (s *RDBConfigStore) DeleteVirtualMCP(ctx context.Context, id uint) error {
 	return s.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Where("tool_group_id = ?", id).Delete(&tables.TableVirtualKeyVirtualMCP{}).Error; err != nil {
 			return err
 		}
-		return tx.Delete(&tables.TableVirtualMCP{}, id).Error
+		result := tx.Delete(&tables.TableVirtualMCP{}, id)
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 0 {
+			return ErrNotFound
+		}
+		return nil
 	})
 }
 
@@ -5813,6 +5969,12 @@ func (s *RDBConfigStore) UpdateRateLimit(ctx context.Context, rateLimit *tables.
 		rateLimit.RequestLastReset = existing.RequestLastReset
 		rateLimit.TokenUsageResetEpoch = existing.TokenUsageResetEpoch
 		rateLimit.RequestUsageResetEpoch = existing.RequestUsageResetEpoch
+		// A write whose request left the cached read flag out keeps the stored flag as
+		// read here under the lock, not the copy the caller read before it, so a flag
+		// saved in between survives. Callers passing a full row mean the value they pass.
+		if rateLimit.KeepStoredExcludeCachedReadTokens {
+			rateLimit.ExcludeCachedReadTokens = existing.ExcludeCachedReadTokens
+		}
 		// created_at is immutable: Save writes every column, so a caller passing a row
 		// it didn't read from the DB (e.g. a config.json reload) would zero it out.
 		rateLimit.CreatedAt = existing.CreatedAt
@@ -6115,6 +6277,412 @@ func (s *RDBConfigStore) DeleteBudget(ctx context.Context, id string, tx ...*gor
 		return s.parseGormError(err)
 	}
 	return nil
+}
+
+// RunInSavepoint runs fn inside a savepoint of tx and rolls back to it when fn fails, so a failed
+// statement in fn does not abort tx on Postgres. A nil tx runs fn as is. Raw statements, since gorm's
+// SavePoint drops the dialect's error and records any on tx itself, which would poison later calls.
+func RunInSavepoint(ctx context.Context, tx *gorm.DB, name string, fn func() error) error {
+	if tx == nil {
+		return fn()
+	}
+	if err := tx.WithContext(ctx).Exec("SAVEPOINT " + name).Error; err != nil {
+		return fmt.Errorf("failed to open savepoint %s: %w", name, err)
+	}
+	if err := fn(); err != nil {
+		if rbErr := tx.WithContext(ctx).Exec("ROLLBACK TO SAVEPOINT " + name).Error; rbErr != nil {
+			return errors.Join(err, fmt.Errorf("failed to roll back to savepoint %s: %w", name, rbErr))
+		}
+		return err
+	}
+	if err := tx.WithContext(ctx).Exec("RELEASE SAVEPOINT " + name).Error; err != nil {
+		return fmt.Errorf("failed to release savepoint %s: %w", name, err)
+	}
+	return nil
+}
+
+// RowLockStrength is the row lock LockRowsInIDOrder takes.
+type RowLockStrength string
+
+const (
+	// LockForUpdate is for writers that may delete the rows.
+	LockForUpdate RowLockStrength = "UPDATE"
+	// LockForNoKeyUpdate leaves FK checks (FOR KEY SHARE) on the rows unblocked.
+	LockForNoKeyUpdate RowLockStrength = "NO KEY UPDATE"
+)
+
+// rowLockChunk bounds the ids one locking statement binds.
+const rowLockChunk = 1000
+
+// LockRowsInIDOrder locks the rows of table whose id is in ids, in byte order of id and in chunks, and
+// returns the ids it locked. Every writer that locks governance rows through it takes them in the same
+// order, so two transactions locking overlapping sets wait instead of deadlocking. COLLATE "C" makes the
+// database order match Go's string order whatever the database collation.
+//
+// match, when set, narrows each chunk to the rows the caller will write: it gets the chunk's ids and
+// returns a condition on the row (aliased t) with its args. A no-op returning nil outside Postgres, where
+// the transaction already holds the database write lock, and for a nil tx or no ids.
+func LockRowsInIDOrder(ctx context.Context, tx *gorm.DB, table string, ids []string, strength RowLockStrength, match func(chunk []string) (string, []any)) ([]string, error) {
+	if tx == nil || tx.Dialector.Name() != "postgres" || len(ids) == 0 {
+		return nil, nil
+	}
+	sorted := slices.Clone(ids)
+	slices.Sort(sorted)
+	sorted = slices.Compact(sorted)
+	var locked []string
+	for start := 0; start < len(sorted); start += rowLockChunk {
+		chunk := sorted[start:min(start+rowLockChunk, len(sorted))]
+		query := "SELECT t.id FROM " + table + " AS t WHERE t.id IN ?"
+		args := []any{chunk}
+		if match != nil {
+			cond, condArgs := match(chunk)
+			query += " AND (" + cond + ")"
+			args = append(args, condArgs...)
+		}
+		query += ` ORDER BY t.id COLLATE "C" FOR ` + string(strength) + " OF t"
+		var chunkLocked []string
+		if err := tx.WithContext(ctx).Raw(query, args...).Scan(&chunkLocked).Error; err != nil {
+			return nil, fmt.Errorf("failed to lock %d rows of %s: %w", len(chunk), table, err)
+		}
+		locked = append(locked, chunkLocked...)
+	}
+	return locked, nil
+}
+
+// calendarAlignmentChunk bounds each IN list and VALUES batch, below SQLite's default limit on query variables.
+const calendarAlignmentChunk = 500
+
+// ownerAlignment reads calendar_aligned of the given rows of model by id.
+func ownerAlignment(db *gorm.DB, model any, ids []string) (map[string]bool, error) {
+	aligned := map[string]bool{}
+	for chunk := range slices.Chunk(ids, calendarAlignmentChunk) {
+		var rows []struct {
+			ID              string
+			CalendarAligned bool
+		}
+		if err := db.Model(model).Select("id", "calendar_aligned").Where("id IN ?", chunk).Find(&rows).Error; err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			aligned[row.ID] = row.CalendarAligned
+		}
+	}
+	return aligned, nil
+}
+
+// GetLimitCalendarAlignment reports, for each existing budget and rate limit, whether it follows an
+// aligned owner: a budget its owner's calendar_aligned (a provider config's budget its key's), a rate
+// limit whether any owner linking it is aligned. Rows that don't exist are left out of the maps. A nil
+// tx (the mock store's transactions) reads nothing.
+func GetLimitCalendarAlignment(ctx context.Context, tx *gorm.DB, budgetIDs, rateLimitIDs []string) (map[string]bool, map[string]bool, error) {
+	if tx == nil {
+		return nil, nil, nil
+	}
+	db := tx.WithContext(ctx)
+	budgets, rateLimits := map[string]bool{}, map[string]bool{}
+
+	type budgetOwners struct {
+		ID               string
+		TeamID           *string
+		CustomerID       *string
+		VirtualKeyID     *string
+		ProviderConfigID *uint
+		ModelConfigID    *string
+	}
+	var budgetRows []budgetOwners
+	for chunk := range slices.Chunk(budgetIDs, calendarAlignmentChunk) {
+		var rows []budgetOwners
+		if err := db.Model(&tables.TableBudget{}).Select("id", "team_id", "customer_id", "virtual_key_id", "provider_config_id", "model_config_id").Where("id IN ?", chunk).Find(&rows).Error; err != nil {
+			return nil, nil, fmt.Errorf("failed to read budget owners: %w", err)
+		}
+		budgetRows = append(budgetRows, rows...)
+	}
+	var teamIDs, customerIDs, keyIDs, modelConfigIDs []string
+	var providerConfigIDs []uint
+	for _, b := range budgetRows {
+		if b.TeamID != nil {
+			teamIDs = append(teamIDs, *b.TeamID)
+		}
+		if b.CustomerID != nil {
+			customerIDs = append(customerIDs, *b.CustomerID)
+		}
+		if b.VirtualKeyID != nil {
+			keyIDs = append(keyIDs, *b.VirtualKeyID)
+		}
+		if b.ModelConfigID != nil {
+			modelConfigIDs = append(modelConfigIDs, *b.ModelConfigID)
+		}
+		if b.ProviderConfigID != nil {
+			providerConfigIDs = append(providerConfigIDs, *b.ProviderConfigID)
+		}
+	}
+	keyOfProviderConfig := map[uint]string{}
+	for chunk := range slices.Chunk(providerConfigIDs, calendarAlignmentChunk) {
+		var rows []struct {
+			ID           uint
+			VirtualKeyID string
+		}
+		if err := db.Model(&tables.TableVirtualKeyProviderConfig{}).Select("id", "virtual_key_id").Where("id IN ?", chunk).Find(&rows).Error; err != nil {
+			return nil, nil, fmt.Errorf("failed to read provider configs of budgets: %w", err)
+		}
+		for _, row := range rows {
+			keyOfProviderConfig[row.ID] = row.VirtualKeyID
+			keyIDs = append(keyIDs, row.VirtualKeyID)
+		}
+	}
+	teams, err := ownerAlignment(db, &tables.TableTeam{}, teamIDs)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to read team alignment: %w", err)
+	}
+	customers, err := ownerAlignment(db, &tables.TableCustomer{}, customerIDs)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to read customer alignment: %w", err)
+	}
+	keys, err := ownerAlignment(db, &tables.TableVirtualKey{}, keyIDs)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to read virtual key alignment: %w", err)
+	}
+	modelConfigs, err := ownerAlignment(db, &tables.TableModelConfig{}, modelConfigIDs)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to read model config alignment: %w", err)
+	}
+	for _, b := range budgetRows {
+		budgets[b.ID] = (b.TeamID != nil && teams[*b.TeamID]) ||
+			(b.CustomerID != nil && customers[*b.CustomerID]) ||
+			(b.VirtualKeyID != nil && keys[*b.VirtualKeyID]) ||
+			(b.ModelConfigID != nil && modelConfigs[*b.ModelConfigID]) ||
+			(b.ProviderConfigID != nil && keys[keyOfProviderConfig[*b.ProviderConfigID]])
+	}
+
+	for chunk := range slices.Chunk(rateLimitIDs, calendarAlignmentChunk) {
+		if err := rateLimitChunkAlignment(db, chunk, rateLimits); err != nil {
+			return nil, nil, fmt.Errorf("failed to read rate limit alignment: %w", err)
+		}
+	}
+	return budgets, rateLimits, nil
+}
+
+// rateLimitChunkAlignment records in aligned whether each existing rate limit of chunk is linked by an
+// aligned owner. A provider config's rate limit follows its key.
+func rateLimitChunkAlignment(db *gorm.DB, chunk []string, aligned map[string]bool) error {
+	var existing []string
+	if err := db.Model(&tables.TableRateLimit{}).Where("id IN ?", chunk).Pluck("id", &existing).Error; err != nil {
+		return err
+	}
+	for _, id := range existing {
+		aligned[id] = false
+	}
+	markLinked := func(linked []string) {
+		for _, id := range linked {
+			if _, ok := aligned[id]; ok {
+				aligned[id] = true
+			}
+		}
+	}
+	for _, model := range []any{&tables.TableTeam{}, &tables.TableCustomer{}, &tables.TableVirtualKey{}, &tables.TableModelConfig{}} {
+		var linked []string
+		if err := db.Model(model).Where("rate_limit_id IN ? AND calendar_aligned = ?", chunk, true).Pluck("rate_limit_id", &linked).Error; err != nil {
+			return err
+		}
+		markLinked(linked)
+	}
+	var linked []string
+	if err := db.Model(&tables.TableVirtualKeyProviderConfig{}).
+		Joins("JOIN governance_virtual_keys ON governance_virtual_keys.id = governance_virtual_key_provider_configs.virtual_key_id").
+		Where("governance_virtual_key_provider_configs.rate_limit_id IN ? AND governance_virtual_keys.calendar_aligned = ?", chunk, true).
+		Pluck("governance_virtual_key_provider_configs.rate_limit_id", &linked).Error; err != nil {
+		return err
+	}
+	markLinked(linked)
+	return nil
+}
+
+// forwardOnly scopes a re-anchoring write so its boundary column only moves forward. SQLite has no SQL
+// guard: the row was read inside the transaction holding the database write lock, so the exact Go
+// comparison in AdoptCalendarAlignment already decided it, and julianday() rounds to milliseconds and
+// would reject a valid move just before the boundary.
+func forwardOnly(db *gorm.DB, column string, boundary time.Time) *gorm.DB {
+	if db.Dialector.Name() == "sqlite" {
+		return db
+	}
+	return db.Where(column+" < ?", boundary)
+}
+
+// lockedInIDOrder scopes a read to lock its rows for update, in the order LockRowsInIDOrder takes them, so
+// the re-anchoring read waits on the usage dump instead of deadlocking with it. No lock outside Postgres.
+func lockedInIDOrder(db *gorm.DB) *gorm.DB {
+	if db.Dialector.Name() != "postgres" {
+		return db
+	}
+	// A string, since gorm's Order drops a clause.Expr without emitting ORDER BY.
+	return dbForUpdate(db).Order(`id COLLATE "C"`)
+}
+
+// AdoptBudgetCalendarAlignment moves the open windows of the given budgets, whose owners just switched
+// calendar alignment on, forward onto the calendar boundary keeping usage, as the API does for the same
+// switch. last_reset never moves back. Returns how many rows moved; a nil tx (the mock store) moves none.
+func AdoptBudgetCalendarAlignment(ctx context.Context, tx *gorm.DB, budgetIDs []string, now time.Time) (int, error) {
+	if tx == nil {
+		return 0, nil
+	}
+	return adoptBudgetCalendarAlignment(tx.WithContext(ctx), budgetIDs, now, tx.Dialector.Name() == "postgres")
+}
+
+// adoptBudgetCalendarAlignment reads each chunk of budgets once, then writes the moved ones in one
+// UPDATE ... FROM (VALUES ...) when batch is set, or one UPDATE per row (SQLite).
+func adoptBudgetCalendarAlignment(db *gorm.DB, budgetIDs []string, now time.Time, batch bool) (int, error) {
+	moved := 0
+	for chunk := range slices.Chunk(budgetIDs, calendarAlignmentChunk) {
+		var budgets []tables.TableBudget
+		if err := lockedInIDOrder(db).Where("id IN ?", chunk).Find(&budgets).Error; err != nil {
+			return moved, fmt.Errorf("failed to read budgets: %w", err)
+		}
+		var adopted []tables.TableBudget
+		for _, budget := range budgets {
+			// Not persisted on the row; the owner has just switched it on.
+			budget.IsCalendarAligned = true
+			if !budget.AdoptCalendarAlignment(now) {
+				continue
+			}
+			budget.RefreshOverrideCyclesRemaining()
+			adopted = append(adopted, budget)
+		}
+		if len(adopted) == 0 {
+			continue
+		}
+		if batch {
+			n, err := adoptBudgetsInOneUpdate(db, adopted)
+			if err != nil {
+				return moved, err
+			}
+			moved += n
+			continue
+		}
+		for _, budget := range adopted {
+			result := forwardOnly(db.Session(&gorm.Session{SkipHooks: true}).Model(&tables.TableBudget{}), "last_reset", budget.LastReset).
+				Where("id = ?", budget.ID).
+				Updates(map[string]any{
+					"last_reset":                budget.LastReset,
+					"override_amount":           budget.OverrideAmount,
+					"override_mode":             budget.OverrideMode,
+					"override_cycles_remaining": budget.OverrideCyclesRemaining,
+					"override_cycles_total":     budget.OverrideCyclesTotal,
+					"override_anchor_reset":     budget.OverrideAnchorReset,
+				})
+			if result.Error != nil {
+				return moved, fmt.Errorf("failed to re-anchor budget %s: %w", budget.ID, result.Error)
+			}
+			moved += int(result.RowsAffected)
+		}
+	}
+	return moved, nil
+}
+
+// adoptBudgetsInOneUpdate writes the re-anchored budgets in one Postgres statement, each row under the same
+// forward-only guard as the per-row path.
+func adoptBudgetsInOneUpdate(db *gorm.DB, budgets []tables.TableBudget) (int, error) {
+	rows := make([]string, 0, len(budgets))
+	args := make([]any, 0, len(budgets)*7)
+	for _, b := range budgets {
+		rows = append(rows, "(?, ?::timestamptz, ?::double precision, ?::varchar, ?::bigint, ?::bigint, ?::timestamptz)")
+		args = append(args, b.ID, b.LastReset, b.OverrideAmount, string(b.OverrideMode), b.OverrideCyclesRemaining, b.OverrideCyclesTotal, b.OverrideAnchorReset)
+	}
+	result := db.Exec(`UPDATE governance_budgets AS t SET last_reset = v.last_reset, override_amount = v.override_amount,
+override_mode = v.override_mode, override_cycles_remaining = v.override_cycles_remaining,
+override_cycles_total = v.override_cycles_total, override_anchor_reset = v.override_anchor_reset
+FROM (VALUES `+strings.Join(rows, ", ")+`) AS v(id, last_reset, override_amount, override_mode, override_cycles_remaining, override_cycles_total, override_anchor_reset)
+WHERE t.id = v.id AND t.last_reset < v.last_reset`, args...)
+	if result.Error != nil {
+		return 0, fmt.Errorf("failed to re-anchor %d budgets: %w", len(budgets), result.Error)
+	}
+	return int(result.RowsAffected), nil
+}
+
+// AdoptRateLimitCalendarAlignment is AdoptBudgetCalendarAlignment for rate limits: the token and request
+// boundaries each move forward onto the calendar grid under their own guard, usage untouched.
+func AdoptRateLimitCalendarAlignment(ctx context.Context, tx *gorm.DB, rateLimitIDs []string, now time.Time) (int, error) {
+	if tx == nil {
+		return 0, nil
+	}
+	return adoptRateLimitCalendarAlignment(tx.WithContext(ctx), rateLimitIDs, now, tx.Dialector.Name() == "postgres")
+}
+
+// adoptRateLimitCalendarAlignment mirrors adoptBudgetCalendarAlignment. A counter that did not move is
+// passed with its stored boundary, so its guard keeps it as it is.
+func adoptRateLimitCalendarAlignment(db *gorm.DB, rateLimitIDs []string, now time.Time, batch bool) (int, error) {
+	moved := 0
+	for chunk := range slices.Chunk(rateLimitIDs, calendarAlignmentChunk) {
+		var rateLimits []tables.TableRateLimit
+		if err := lockedInIDOrder(db).Where("id IN ?", chunk).Find(&rateLimits).Error; err != nil {
+			return moved, fmt.Errorf("failed to read rate limits: %w", err)
+		}
+		var adopted, before []tables.TableRateLimit
+		for _, rateLimit := range rateLimits {
+			stored := rateLimit
+			rateLimit.IsCalendarAligned = true
+			if !rateLimit.AdoptCalendarAlignment(now) {
+				continue
+			}
+			adopted = append(adopted, rateLimit)
+			before = append(before, stored)
+		}
+		if len(adopted) == 0 {
+			continue
+		}
+		if batch {
+			n, err := adoptRateLimitsInOneUpdate(db, adopted)
+			if err != nil {
+				return moved, err
+			}
+			moved += n
+			continue
+		}
+		for i, rateLimit := range adopted {
+			rowMoved := false
+			for _, column := range []struct {
+				name          string
+				before, after time.Time
+			}{
+				{"token_last_reset", before[i].TokenLastReset, rateLimit.TokenLastReset},
+				{"request_last_reset", before[i].RequestLastReset, rateLimit.RequestLastReset},
+			} {
+				if column.after.Equal(column.before) {
+					continue
+				}
+				result := forwardOnly(db.Session(&gorm.Session{SkipHooks: true}).Model(&tables.TableRateLimit{}), column.name, column.after).
+					Where("id = ?", rateLimit.ID).
+					Update(column.name, column.after)
+				if result.Error != nil {
+					return moved, fmt.Errorf("failed to re-anchor rate limit %s: %w", rateLimit.ID, result.Error)
+				}
+				rowMoved = rowMoved || result.RowsAffected > 0
+			}
+			if rowMoved {
+				moved++
+			}
+		}
+	}
+	return moved, nil
+}
+
+// adoptRateLimitsInOneUpdate writes the re-anchored rate limits in one Postgres statement; each counter
+// moves only forward, independently of the other.
+func adoptRateLimitsInOneUpdate(db *gorm.DB, rateLimits []tables.TableRateLimit) (int, error) {
+	rows := make([]string, 0, len(rateLimits))
+	args := make([]any, 0, len(rateLimits)*3)
+	for _, rl := range rateLimits {
+		rows = append(rows, "(?, ?::timestamptz, ?::timestamptz)")
+		args = append(args, rl.ID, rl.TokenLastReset, rl.RequestLastReset)
+	}
+	result := db.Exec(`UPDATE governance_rate_limits AS t SET
+token_last_reset = CASE WHEN t.token_last_reset < v.token_last_reset THEN v.token_last_reset ELSE t.token_last_reset END,
+request_last_reset = CASE WHEN t.request_last_reset < v.request_last_reset THEN v.request_last_reset ELSE t.request_last_reset END
+FROM (VALUES `+strings.Join(rows, ", ")+`) AS v(id, token_last_reset, request_last_reset)
+WHERE t.id = v.id AND (t.token_last_reset < v.token_last_reset OR t.request_last_reset < v.request_last_reset)`, args...)
+	if result.Error != nil {
+		return 0, fmt.Errorf("failed to re-anchor %d rate limits: %w", len(rateLimits), result.Error)
+	}
+	return int(result.RowsAffected), nil
 }
 
 // UpdateBudgetUsage updates only the current_usage field of a budget.
@@ -7134,8 +7702,14 @@ func (s *RDBConfigStore) DeleteModelConfig(ctx context.Context, id string, tx ..
 	return nil
 }
 
-// GetGovernanceConfig retrieves the governance configuration from the database.
-func (s *RDBConfigStore) GetGovernanceConfig(ctx context.Context) (*GovernanceConfig, error) {
+// GetGovernanceConfig retrieves the governance configuration from the database, through tx when one is
+// given so a caller can plan writes from the state its own transaction sees.
+func (s *RDBConfigStore) GetGovernanceConfig(ctx context.Context, tx ...*gorm.DB) (*GovernanceConfig, error) {
+	db := s.DB()
+	var txDB *gorm.DB
+	if len(tx) > 0 && tx[0] != nil {
+		db, txDB = tx[0], tx[0]
+	}
 	var virtualKeys []tables.TableVirtualKey
 	var teams []tables.TableTeam
 	var customers []tables.TableCustomer
@@ -7143,52 +7717,46 @@ func (s *RDBConfigStore) GetGovernanceConfig(ctx context.Context) (*GovernanceCo
 	var rateLimits []tables.TableRateLimit
 	var modelConfigs []tables.TableModelConfig
 	var providers []tables.TableProvider
-	var routingRules []tables.TableRoutingRule
 	var pricingOverrides []tables.TablePricingOverride
 	var governanceConfigs []tables.TableGovernanceConfig
 
-	loadedVKs, err := s.getGovernanceConfigVirtualKeys(ctx)
+	loadedVKs, err := s.getGovernanceConfigVirtualKeys(ctx, txDB)
 	if err != nil {
 		return nil, err
 	}
 	virtualKeys = loadedVKs
-	if err := s.DB().WithContext(ctx).
+	if err := db.WithContext(ctx).
 		Select(teamSelectWithVKCount).
 		Find(&teams).Error; err != nil {
 		return nil, err
 	}
-	if err := s.DB().WithContext(ctx).Find(&customers).Error; err != nil {
+	if err := db.WithContext(ctx).Find(&customers).Error; err != nil {
 		return nil, err
 	}
-	if err := s.DB().WithContext(ctx).Find(&budgets).Error; err != nil {
+	if err := db.WithContext(ctx).Find(&budgets).Error; err != nil {
 		return nil, err
 	}
-	if err := s.DB().WithContext(ctx).Find(&rateLimits).Error; err != nil {
+	if err := db.WithContext(ctx).Find(&rateLimits).Error; err != nil {
 		return nil, err
 	}
-	if err := s.DB().WithContext(ctx).Find(&modelConfigs).Error; err != nil {
+	if err := db.WithContext(ctx).Find(&modelConfigs).Error; err != nil {
 		return nil, err
 	}
-	if err := s.DB().WithContext(ctx).Find(&providers).Error; err != nil {
+	if err := db.WithContext(ctx).Find(&providers).Error; err != nil {
 		return nil, err
 	}
-	if err := s.loadRoutingRulesOrdered(ctx, &routingRules); err != nil {
-		return nil, err
-	}
-	if err := s.DB().WithContext(ctx).Find(&pricingOverrides).Error; err != nil {
+	if err := db.WithContext(ctx).Find(&pricingOverrides).Error; err != nil {
 		return nil, err
 	}
 	// Fetching governance config for username and password
-	if err := s.DB().WithContext(ctx).Find(&governanceConfigs).Error; err != nil {
+	if err := db.WithContext(ctx).Find(&governanceConfigs).Error; err != nil {
 		return nil, err
 	}
 	// Check if any config is present
-	if len(virtualKeys) == 0 && len(teams) == 0 && len(customers) == 0 && len(budgets) == 0 && len(rateLimits) == 0 && len(modelConfigs) == 0 && len(providers) == 0 && len(governanceConfigs) == 0 && len(routingRules) == 0 && len(pricingOverrides) == 0 {
+	if len(virtualKeys) == 0 && len(teams) == 0 && len(customers) == 0 && len(budgets) == 0 && len(rateLimits) == 0 && len(modelConfigs) == 0 && len(providers) == 0 && len(governanceConfigs) == 0 && len(pricingOverrides) == 0 {
 		return nil, nil
 	}
 	var authConfig *AuthConfig
-	var complexityAnalyzerConfig *ComplexityAnalyzerConfig
-	var complexitySemanticConfig *complexitySemanticConfigRecord
 	if len(governanceConfigs) > 0 {
 		// Checking if username and password is present
 		var username *string
@@ -7202,55 +7770,6 @@ func (s *RDBConfigStore) GetGovernanceConfig(ctx context.Context) (*GovernanceCo
 				password = bifrost.Ptr(entry.Value)
 			case tables.ConfigIsAuthEnabledKey:
 				isEnabled = entry.Value == "true"
-			case tables.ConfigComplexityAnalyzerConfigKey:
-				if strings.TrimSpace(entry.Value) == "" {
-					continue
-				}
-				decoded, err := DecodeComplexityAnalyzerConfig([]byte(entry.Value))
-				if err != nil {
-					if s.logger != nil {
-						s.logger.Warn("failed to load complexity analyzer config from governance_config: %v", err)
-					}
-					continue
-				}
-				complexityAnalyzerConfig = decoded
-			case tables.ConfigComplexitySemanticConfigKey:
-				if strings.TrimSpace(entry.Value) == "" {
-					continue
-				}
-				decoded, err := decodeComplexitySemanticConfigRow([]byte(entry.Value))
-				if err != nil {
-					if s.logger != nil {
-						s.logger.Warn("failed to load complexity semantic config from governance_config: %v", err)
-					}
-					continue
-				}
-				complexitySemanticConfig = decoded
-			}
-		}
-		// Attached after the loop because governance_config rows arrive in no
-		// particular order, so the semantic row may be read before the analyzer
-		// row it belongs to. A semantic section that fails validation is dropped
-		// rather than discarding the analyzer config with it, matching how a
-		// bad analyzer row degrades to defaults instead of failing the load.
-		// The analyzer row alone is not a usable config: it carries tier
-		// boundaries, while the exemplars every classification needs live in the
-		// semantic row. Without that row there is nothing to route with, so the
-		// caller falls back to defaults exactly as it would on a fresh install.
-		if complexityAnalyzerConfig != nil {
-			combined := applyComplexitySemanticConfigRow(complexityAnalyzerConfig, complexitySemanticConfig)
-			if combined == nil {
-				complexityAnalyzerConfig = nil
-			} else {
-				normalized := combined.Normalized()
-				if err := normalized.Validate(); err != nil {
-					if s.logger != nil {
-						s.logger.Warn("failed to apply complexity semantic config from governance_config: %v", err)
-					}
-					complexityAnalyzerConfig = nil
-				} else {
-					complexityAnalyzerConfig = &normalized
-				}
 			}
 		}
 		if username != nil && password != nil {
@@ -7262,21 +7781,18 @@ func (s *RDBConfigStore) GetGovernanceConfig(ctx context.Context) (*GovernanceCo
 		}
 	}
 	return &GovernanceConfig{
-		VirtualKeys:              virtualKeys,
-		Teams:                    teams,
-		Customers:                customers,
-		Budgets:                  budgets,
-		RateLimits:               rateLimits,
-		ModelConfigs:             modelConfigs,
-		Providers:                providers,
-		RoutingRules:             routingRules,
-		PricingOverrides:         pricingOverrides,
-		AuthConfig:               authConfig,
-		ComplexityAnalyzerConfig: complexityAnalyzerConfig,
+		VirtualKeys:      virtualKeys,
+		Teams:            teams,
+		Customers:        customers,
+		Budgets:          budgets,
+		RateLimits:       rateLimits,
+		ModelConfigs:     modelConfigs,
+		Providers:        providers,
+		PricingOverrides: pricingOverrides,
+		AuthConfig:       authConfig,
 	}, nil
 }
 
-// GetComplexityAnalyzerConfig retrieves the typed complexity analyzer config.
 func (s *RDBConfigStore) GetComplexityAnalyzerConfig(ctx context.Context) (*ComplexityAnalyzerConfig, error) {
 	return s.getComplexityAnalyzerConfigWithDB(ctx, s.DB())
 }
@@ -7575,20 +8091,26 @@ func (s *RDBConfigStore) updateComplexityAnalyzerConfigWithTx(ctx context.Contex
 
 // GetAuthConfig retrieves the auth configuration from the database.
 func (s *RDBConfigStore) GetAuthConfig(ctx context.Context) (*AuthConfig, error) {
+	return ReadAuthConfig(ctx, s.DB())
+}
+
+// ReadAuthConfig reads the auth configuration from its three rows in db, nil when the username or
+// the password has none. The config store and the live store's auth settings kind both read it here.
+func ReadAuthConfig(ctx context.Context, db *gorm.DB) (*AuthConfig, error) {
 	var username *string
 	var password *string
 	var isEnabled bool
-	if err := s.DB().WithContext(ctx).First(&tables.TableGovernanceConfig{}, "key = ?", tables.ConfigAdminUsernameKey).Select("value").Scan(&username).Error; err != nil {
+	if err := db.WithContext(ctx).First(&tables.TableGovernanceConfig{}, "key = ?", tables.ConfigAdminUsernameKey).Select("value").Scan(&username).Error; err != nil {
 		if !errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, err
 		}
 	}
-	if err := s.DB().WithContext(ctx).First(&tables.TableGovernanceConfig{}, "key = ?", tables.ConfigAdminPasswordKey).Select("value").Scan(&password).Error; err != nil {
+	if err := db.WithContext(ctx).First(&tables.TableGovernanceConfig{}, "key = ?", tables.ConfigAdminPasswordKey).Select("value").Scan(&password).Error; err != nil {
 		if !errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, err
 		}
 	}
-	if err := s.DB().WithContext(ctx).First(&tables.TableGovernanceConfig{}, "key = ?", tables.ConfigIsAuthEnabledKey).Select("value").Scan(&isEnabled).Error; err != nil {
+	if err := db.WithContext(ctx).First(&tables.TableGovernanceConfig{}, "key = ?", tables.ConfigIsAuthEnabledKey).Select("value").Scan(&isEnabled).Error; err != nil {
 		if !errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, err
 		}
@@ -7630,8 +8152,15 @@ func (s *RDBConfigStore) UpdateAuthConfig(ctx context.Context, config *AuthConfi
 
 // GetProxyConfig retrieves the proxy configuration from the database.
 func (s *RDBConfigStore) GetProxyConfig(ctx context.Context) (*tables.GlobalProxyConfig, error) {
+	return ReadProxyConfig(ctx, s.DB())
+}
+
+// ReadProxyConfig reads the global proxy configuration row from db, nil when there is none, with
+// its password decrypted. A row that does not decode or decrypt fails with ErrConfigUnreadable. The
+// config store and the live store's proxy settings kind both read it here.
+func ReadProxyConfig(ctx context.Context, db *gorm.DB) (*tables.GlobalProxyConfig, error) {
 	var configEntry tables.TableGovernanceConfig
-	if err := s.DB().WithContext(ctx).First(&configEntry, "key = ?", tables.ConfigProxyKey).Error; err != nil {
+	if err := db.WithContext(ctx).First(&configEntry, "key = ?", tables.ConfigProxyKey).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, nil
 		}
@@ -7642,7 +8171,7 @@ func (s *RDBConfigStore) GetProxyConfig(ctx context.Context) (*tables.GlobalProx
 	}
 	var proxyConfig tables.GlobalProxyConfig
 	if err := json.Unmarshal([]byte(configEntry.Value), &proxyConfig); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal proxy config: %w", err)
+		return nil, fmt.Errorf("%w: failed to unmarshal proxy config: %w", ErrConfigUnreadable, err)
 	}
 	// Decrypt the password if it's not empty
 	if proxyConfig.Password != "" {
@@ -7651,7 +8180,7 @@ func (s *RDBConfigStore) GetProxyConfig(ctx context.Context) (*tables.GlobalProx
 			// If decryption fails due to uninitialized key, the password might be stored in plaintext
 			// (from before encryption was enabled), so we return it as-is
 			if !errors.Is(err, encrypt.ErrEncryptionKeyNotInitialized) {
-				return nil, fmt.Errorf("failed to decrypt proxy password: %w", err)
+				return nil, fmt.Errorf("%w: failed to decrypt proxy password: %w", ErrConfigUnreadable, err)
 			}
 		} else {
 			proxyConfig.Password = decryptedPassword
@@ -7804,33 +8333,6 @@ func (s *RDBConfigStore) DeleteExpiredTempTokens(ctx context.Context, before tim
 // ExecuteTransaction executes a transaction.
 func (s *RDBConfigStore) ExecuteTransaction(ctx context.Context, fn func(tx *gorm.DB) error) error {
 	return s.DB().WithContext(ctx).Transaction(fn)
-}
-
-// RetryOnNotFound retries a function up to 3 times with 1-second delays if it returns ErrNotFound
-func (s *RDBConfigStore) RetryOnNotFound(ctx context.Context, fn func(ctx context.Context) (any, error), maxRetries int, retryDelay time.Duration) (any, error) {
-	var lastErr error
-	for attempt := range maxRetries {
-		result, err := fn(ctx)
-		if err == nil {
-			return result, nil
-		}
-		if !errors.Is(err, ErrNotFound) && !errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, err
-		}
-
-		lastErr = err
-
-		// Don't wait after the last attempt
-		if attempt < maxRetries-1 {
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			case <-time.After(retryDelay):
-				// Continue to next retry
-			}
-		}
-	}
-	return nil, lastErr
 }
 
 // doesTableExist checks if a table exists in the database.
@@ -8137,6 +8639,72 @@ func (s *RDBConfigStore) GetAdminOauthTokenByMCPClientID(ctx context.Context, mc
 	return &token, nil
 }
 
+// GetLastSignedInOauthUserTokens returns up to limit active per-identity token
+// rows of an MCP client, most recent sign-in first. Rows from before
+// signed_in_at existed order by created_at.
+func (s *RDBConfigStore) GetLastSignedInOauthUserTokens(ctx context.Context, mcpClientID string, limit int) ([]tables.TableMCPOauthToken, error) {
+	if mcpClientID == "" || limit <= 0 {
+		return nil, nil
+	}
+	var tokens []tables.TableMCPOauthToken
+	if err := s.DB().WithContext(ctx).
+		Where("mcp_client_id = ? AND auth_mode IN ? AND status = ?", mcpClientID, perUserOauthAuthModes, "active").
+		Order("COALESCE(signed_in_at, created_at) DESC, id DESC").
+		Limit(limit).
+		Find(&tokens).Error; err != nil {
+		return nil, fmt.Errorf("failed to get last signed-in oauth user tokens: %w", err)
+	}
+	return tokens, nil
+}
+
+// SetOauthStandInToken records tokenID as the caller sign-in standing in for
+// the MCP client's dead admin credential, and clears the mark from the client's
+// other rows. An empty tokenID clears it from all of them.
+func (s *RDBConfigStore) SetOauthStandInToken(ctx context.Context, mcpClientID, tokenID string, at time.Time) error {
+	if mcpClientID == "" {
+		return nil
+	}
+	return s.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// UpdateColumn: a stand-in mark is not an edit of the credential, so updated_at stays.
+		if err := tx.Model(&tables.TableMCPOauthToken{}).
+			Where("mcp_client_id = ? AND id <> ? AND stood_in_at IS NOT NULL", mcpClientID, tokenID).
+			UpdateColumn("stood_in_at", nil).Error; err != nil {
+			return fmt.Errorf("failed to clear the oauth stand-in token: %w", err)
+		}
+		if tokenID == "" {
+			return nil
+		}
+		if err := tx.Model(&tables.TableMCPOauthToken{}).
+			Where("mcp_client_id = ? AND id = ?", mcpClientID, tokenID).
+			UpdateColumn("stood_in_at", at).Error; err != nil {
+			return fmt.Errorf("failed to record the oauth stand-in token: %w", err)
+		}
+		return nil
+	})
+}
+
+// GetOauthStandInTokensByMCPClientIDs returns, for each of the given MCP
+// clients that has one, the active caller token row recorded as standing in
+// for its admin credential, with its virtual key preloaded for display.
+func (s *RDBConfigStore) GetOauthStandInTokensByMCPClientIDs(ctx context.Context, mcpClientIDs []string) (map[string]*tables.TableMCPOauthToken, error) {
+	result := make(map[string]*tables.TableMCPOauthToken, len(mcpClientIDs))
+	if len(mcpClientIDs) == 0 {
+		return result, nil
+	}
+	var tokens []tables.TableMCPOauthToken
+	if err := s.DB().WithContext(ctx).Preload("VirtualKey").
+		Where("mcp_client_id IN ? AND auth_mode IN ? AND status = ? AND stood_in_at IS NOT NULL", mcpClientIDs, perUserOauthAuthModes, "active").
+		Order("stood_in_at ASC").
+		Find(&tokens).Error; err != nil {
+		return nil, fmt.Errorf("failed to get oauth stand-in tokens: %w", err)
+	}
+	// Ascending, so the latest mark wins should two rows of a client carry one.
+	for i := range tokens {
+		result[tokens[i].MCPClientID] = &tokens[i]
+	}
+	return result, nil
+}
+
 // GetAdminOauthTokensByMCPClientIDs is GetAdminOauthTokenByMCPClientID's
 // batch counterpart, styled after GetOauthConfigsByIDs: one query resolving
 // the retained admin-mode token row for each of the given MCP client IDs,
@@ -8202,6 +8770,12 @@ func (s *RDBConfigStore) PromoteSharedOauthTokenToAdmin(ctx context.Context, oau
 		}
 		if shared.Status != "active" {
 			return fmt.Errorf("shared oauth token for config %s has status %q, expected 'active'", oauthConfigID, shared.Status)
+		}
+		// A fresh admin credential ends any caller sign-in's stand-in for it.
+		if err := tx.Model(&tables.TableMCPOauthToken{}).
+			Where("mcp_client_id = ? AND stood_in_at IS NOT NULL", mcpClientID).
+			UpdateColumn("stood_in_at", nil).Error; err != nil {
+			return fmt.Errorf("failed to clear the oauth stand-in token for MCP client %s: %w", mcpClientID, err)
 		}
 
 		var admin tables.TableMCPOauthToken
@@ -8344,12 +8918,18 @@ func (s *RDBConfigStore) CreateOauthToken(ctx context.Context, token *tables.Tab
 		// upsert, which always means new credentials replacing old).
 		now := time.Now()
 		token.LastRefreshedAt = &now
+		token.SignedInAt = &now
+		token.StoodInAt = existing.StoodInAt // a new sign-in on the binding keeps its stand-in mark
 		return txDB.Save(token).Error
 	}
 	if !errors.Is(lookupErr, gorm.ErrRecordNotFound) {
 		return fmt.Errorf("failed to query oauth token: %w", lookupErr)
 	}
 
+	if token.SignedInAt == nil {
+		now := time.Now()
+		token.SignedInAt = &now
+	}
 	if err := txDB.Create(token).Error; err != nil {
 		return fmt.Errorf("failed to create oauth token: %w", err)
 	}
@@ -8611,9 +9191,16 @@ func (s *RDBConfigStore) claimOauthFlowByStateAndModes(ctx context.Context, stat
 	// Doing the transition atomically in one UPDATE keyed on (state, status)
 	// closes that window: it can only succeed against the exact row this
 	// state token names, in whatever state it was in at that instant.
-	updateResult := s.DB().WithContext(ctx).Model(&tables.TableMCPOauthFlow{}).
-		Where("state = ? AND status = ? AND flow_mode IN ?", state, "pending", modes).
-		Update("status", "claiming")
+	//
+	// A per-user callback that checked the browser's cookie puts the hash it matched on ctx
+	// (BifrostContextKeyMCPOAuthFlowBrowserBinding), and the claim holds it too: a start from another browser
+	// since the check rewrote the hash, and that browser now finishes the flow.
+	claim := s.DB().WithContext(ctx).Model(&tables.TableMCPOauthFlow{}).
+		Where("state = ? AND status = ? AND flow_mode IN ?", state, "pending", modes)
+	if binding, _ := ctx.Value(schemas.BifrostContextKeyMCPOAuthFlowBrowserBinding).(string); binding != "" {
+		claim = claim.Where("browser_binding_hash = ?", binding)
+	}
+	updateResult := claim.Update("status", "claiming")
 	if updateResult.Error != nil {
 		return nil, fmt.Errorf("failed to claim oauth flow: %w", updateResult.Error)
 	}
@@ -8722,6 +9309,19 @@ func (s *RDBConfigStore) RecordOAuthFlowIssuer(ctx context.Context, id, state, i
 		Updates(map[string]any{"issuer": issuer, "iss_parameter_supported": issParameterSupported})
 	if result.Error != nil {
 		return false, fmt.Errorf("failed to record the expected issuer on oauth flow %s: %w", id, result.Error)
+	}
+	return result.RowsAffected > 0, nil
+}
+
+// RecordOAuthFlowBrowserBinding writes only the hash that ties a per-user flow to the browser that
+// started it, while the flow is still pending with state, so a sign-in renewed meanwhile keeps its
+// new state and verifier. Starting the flow again replaces the hash: the latest browser finishes it.
+func (s *RDBConfigStore) RecordOAuthFlowBrowserBinding(ctx context.Context, id, state, bindingHash string) (bool, error) {
+	result := s.DB().WithContext(ctx).Model(&tables.TableMCPOauthFlow{}).
+		Where("id = ? AND state = ? AND status = ?", id, state, "pending").
+		Update("browser_binding_hash", bindingHash)
+	if result.Error != nil {
+		return false, fmt.Errorf("failed to record the browser binding on oauth flow %s: %w", id, result.Error)
 	}
 	return result.RowsAffected > 0, nil
 }
@@ -10999,6 +11599,11 @@ func (s *RDBConfigStore) CreateWebhookEndpoint(ctx context.Context, endpoint *ta
 // hash excludes it, so a changed config.json secret is intentionally inert).
 // Changing the URL resets the consecutive-failure counter; re-enabling a
 // disabled endpoint does not — only a successful delivery clears the streak.
+// A header whose value is a masked placeholder (what a read returns) keeps the
+// value the row stores under that name, read in this transaction, so a caller
+// that sends a read back never writes the placeholder over the stored value.
+// An empty ConfigHash keeps the stored one, so an edit made here is not
+// overwritten at the next boot by the unchanged config.json endpoint.
 func (s *RDBConfigStore) UpdateWebhookEndpoint(ctx context.Context, endpoint *tables.TableWebhookEndpoint) error {
 	if endpoint == nil {
 		return fmt.Errorf("webhook endpoint cannot be nil")
@@ -11017,7 +11622,7 @@ func (s *RDBConfigStore) UpdateWebhookEndpoint(ctx context.Context, endpoint *ta
 		existing.Name = endpoint.Name
 		existing.URL = endpoint.URL
 		existing.Events = endpoint.Events
-		existing.Headers = endpoint.Headers
+		existing.Headers = restoreMaskedWebhookHeaders(endpoint.Headers, existing.Headers)
 		existing.IncludeResponse = endpoint.IncludeResponse
 		existing.AllowPrivateNetwork = endpoint.AllowPrivateNetwork
 		existing.Disabled = endpoint.Disabled
@@ -11027,10 +11632,31 @@ func (s *RDBConfigStore) UpdateWebhookEndpoint(ctx context.Context, endpoint *ta
 		existing.AttemptTimeoutSeconds = endpoint.AttemptTimeoutSeconds
 		existing.MaxResponsePayloadKBs = endpoint.MaxResponsePayloadKBs
 		existing.MaxConcurrentDeliveries = endpoint.MaxConcurrentDeliveries
-		existing.ConfigHash = endpoint.ConfigHash
+		if endpoint.ConfigHash != "" {
+			existing.ConfigHash = endpoint.ConfigHash
+		}
 		persist := cloneWebhookEndpointForPersistence(&existing)
 		return s.parseGormError(tx.WithContext(ctx).Save(persist).Error)
 	})
+}
+
+// restoreMaskedWebhookHeaders returns sent with every masked placeholder replaced by the value
+// stored holds under the same name; a placeholder with no stored value is kept as sent. sent is
+// left as it is.
+func restoreMaskedWebhookHeaders(sent, stored map[string]schemas.SecretVar) map[string]schemas.SecretVar {
+	if len(sent) == 0 {
+		return sent
+	}
+	out := make(map[string]schemas.SecretVar, len(sent))
+	for name, value := range sent {
+		if value.IsMaskedPlaceholder() {
+			if kept, found := stored[name]; found {
+				value = kept
+			}
+		}
+		out[name] = value
+	}
+	return out
 }
 
 // DeleteWebhookEndpoint removes a webhook endpoint by ID.
@@ -11604,19 +12230,6 @@ func (s *RDBConfigStore) DeleteMCPPerUserDiscovery(ctx context.Context, mode sch
 	}
 	if err := q.Delete(&tables.TableMCPPerUserDiscovery{}).Error; err != nil {
 		return fmt.Errorf("failed to delete mcp per-user discovery (mode=%s): %w", mode, err)
-	}
-	return nil
-}
-
-// DeleteMCPPerUserDiscoveriesByClient removes every caller's discovery for one
-// client: the client was deleted, changed auth type, or had per-user discovery
-// turned off.
-func (s *RDBConfigStore) DeleteMCPPerUserDiscoveriesByClient(ctx context.Context, mcpClientID string) error {
-	if strings.TrimSpace(mcpClientID) == "" {
-		return nil
-	}
-	if err := s.DB().WithContext(ctx).Where("mcp_client_id = ?", mcpClientID).Delete(&tables.TableMCPPerUserDiscovery{}).Error; err != nil {
-		return fmt.Errorf("failed to delete mcp per-user discoveries for client %s: %w", mcpClientID, err)
 	}
 	return nil
 }

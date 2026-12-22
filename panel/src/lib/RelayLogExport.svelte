@@ -21,10 +21,10 @@
 	let controller: AbortController | null = null;
 	const bounds = $derived(new URLSearchParams(snapshot.query));
 	function text(zh: string, en: string): string { return i18n.locale === 'zh-CN' ? zh : en; }
-	function showModal(dialog: HTMLDialogElement): { destroy: () => void } {
+	function showModal(dialog: HTMLDialogElement): () => void {
 		const opener = document.activeElement;
 		dialog.showModal();
-		return { destroy: () => { dialog.close(); if (opener instanceof HTMLElement && opener.isConnected) opener.focus(); } };
+		return () => { dialog.close(); if (opener instanceof HTMLElement && opener.isConnected) opener.focus(); };
 	}
 	function containTab(event: KeyboardEvent): void {
 		if (event.key !== 'Tab') return;
@@ -82,7 +82,7 @@
 	onMount(() => () => cancel());
 </script>
 
-<dialog class="export-dialog" aria-labelledby="relay-export-title" use:showModal onkeydown={containTab} oncancel={(event) => { event.preventDefault(); close(); }}>
+<dialog class="export-dialog" aria-labelledby="relay-export-title" {@attach showModal} onkeydown={containTab} oncancel={(event) => { event.preventDefault(); close(); }}>
 	<header><h2 id="relay-export-title">{text('导出 Relay 日志', 'Export relay logs')}</h2><Button variant="ghost" size="icon" type="button" aria-label={text('关闭导出', 'Close export')} title={i18n.t('elygate.close')} onclick={close}><X size={18} aria-hidden="true" /></Button></header>
 	<form onsubmit={(event) => void start(event)}>
 		<fieldset disabled={exporting}><legend>{text('导出范围', 'Export scope')}</legend>

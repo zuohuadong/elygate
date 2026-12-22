@@ -1,6 +1,6 @@
 import tailwindcss from '@tailwindcss/vite';
 import { svelte } from '@sveltejs/vite-plugin-svelte';
-import { defineConfig, type Plugin } from 'vite';
+import { defineConfig } from 'vite';
 import { bundledDocsPlugin } from './vite-docs-plugin.mjs';
 import { resolveEnterprisePanelModule } from './vite-enterprise-panel.mjs';
 
@@ -11,22 +11,8 @@ const enterprisePanelPath = resolveEnterprisePanelModule({
 	required: runtimeProcess?.env?.BIFROST_REQUIRE_ENTERPRISE_PANEL === 'true',
 });
 
-function stripSvadminSourceDirective(): Plugin {
-	return {
-		name: 'elygate-strip-svadmin-source-directive',
-		enforce: 'pre',
-		transform: {
-			filter: { id: /@svadmin[\\/]ui.*\.css(?:\?|$)/ },
-			handler(code) {
-				const cleaned = code.replace(/@source\s+["'][^"']+["'];/g, '');
-				return cleaned === code ? undefined : { code: cleaned, map: null };
-			},
-		},
-	};
-}
-
 export default defineConfig({
-	plugins: [bundledDocsPlugin(), stripSvadminSourceDirective(), tailwindcss(), svelte()],
+	plugins: [bundledDocsPlugin(), tailwindcss(), svelte()],
 	define: {
 		'process.env.APP_NAME': JSON.stringify(
 			runtimeProcess?.env?.APP_NAME ??

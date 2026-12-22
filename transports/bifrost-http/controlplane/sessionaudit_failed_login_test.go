@@ -41,12 +41,12 @@ func TestDashboardFailedLoginAuditRegisteredRoutes(t *testing.T) {
 	authConfig := &configstore.AuthConfig{IsEnabled: true,
 		AdminUserName: schemas.NewSecretVar("failed-login-admin-secret"), AdminPassword: schemas.NewSecretVar(hash)}
 	require.NoError(t, cs.UpdateAuthConfig(ctx, authConfig))
-	auth, err := handlers.InitAuthMiddleware(cs, nil, nil, "")
+	auth, err := handlers.InitAuthMiddleware(cs, &configstore.ClientConfig{}, nil, nil, "")
 	require.NoError(t, err)
 	audit := NewHandler(store, nil)
 	r := router.New()
 	audit.RegisterRoutes(r, auth.APIMiddleware())
-	sessionHandler, err := handlers.NewSessionHandler(store.ConfigStoreWithSessionAudit(), nil)
+	sessionHandler, err := handlers.NewSessionHandler(store.ConfigStoreWithSessionAudit(), nil, nil)
 	require.NoError(t, err)
 	sessionHandler.RegisterRoutes(r,
 		auth.APIMiddleware(), audit.ManagementAuditMiddleware(testLogger))
@@ -137,11 +137,11 @@ func TestDashboardLoginRateLimitAuditRoutes(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, cs.UpdateAuthConfig(ctx, &configstore.AuthConfig{IsEnabled: true,
 		AdminUserName: schemas.NewSecretVar("admin"), AdminPassword: schemas.NewSecretVar(hash)}))
-	auth, err := handlers.InitAuthMiddleware(cs, nil, nil, "")
+	auth, err := handlers.InitAuthMiddleware(cs, &configstore.ClientConfig{}, nil, nil, "")
 	require.NoError(t, err)
 	audit := NewHandler(store, nil)
 	r := router.New()
-	sessionHandler, err := handlers.NewSessionHandler(store.ConfigStoreWithSessionAudit(), nil)
+	sessionHandler, err := handlers.NewSessionHandler(store.ConfigStoreWithSessionAudit(), nil, nil)
 	require.NoError(t, err)
 	sessionHandler.RegisterRoutes(r,
 		auth.APIMiddleware(), audit.ManagementAuditMiddleware(testLogger))
@@ -202,7 +202,7 @@ func TestDashboardFailedLoginAuditFailurePreservesUnauthorized(t *testing.T) {
 	authConfig := &configstore.AuthConfig{IsEnabled: true,
 		AdminUserName: schemas.NewSecretVar("admin"), AdminPassword: schemas.NewSecretVar(hash)}
 	require.NoError(t, cs.UpdateAuthConfig(context.Background(), authConfig))
-	auth, err := handlers.InitAuthMiddleware(cs, nil, nil, "")
+	auth, err := handlers.InitAuthMiddleware(cs, &configstore.ClientConfig{}, nil, nil, "")
 	require.NoError(t, err)
 	failures := 0
 	require.NoError(t, cs.DB().Callback().Create().Before("gorm:create").Register("test:failed-login-audit", func(tx *gorm.DB) {
@@ -214,7 +214,7 @@ func TestDashboardFailedLoginAuditFailurePreservesUnauthorized(t *testing.T) {
 	t.Cleanup(func() { cs.DB().Callback().Create().Remove("test:failed-login-audit") })
 	audit := NewHandler(store, nil)
 	r := router.New()
-	sessionHandler, err := handlers.NewSessionHandler(store.ConfigStoreWithSessionAudit(), nil)
+	sessionHandler, err := handlers.NewSessionHandler(store.ConfigStoreWithSessionAudit(), nil, nil)
 	require.NoError(t, err)
 	sessionHandler.RegisterRoutes(r,
 		auth.APIMiddleware(), audit.ManagementAuditMiddleware(testLogger))

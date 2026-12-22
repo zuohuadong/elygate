@@ -60,12 +60,12 @@ func TestDashboardSessionAuditRegisteredLoginLogout(t *testing.T) {
 	authConfig := &configstore.AuthConfig{IsEnabled: true,
 		AdminUserName: schemas.NewSecretVar("dashboard-admin"), AdminPassword: schemas.NewSecretVar(hash)}
 	require.NoError(t, cs.UpdateAuthConfig(ctx, authConfig))
-	auth, err := handlers.InitAuthMiddleware(cs, nil, nil, "")
+	auth, err := handlers.InitAuthMiddleware(cs, &configstore.ClientConfig{}, nil, nil, "")
 	require.NoError(t, err)
 	r := router.New()
 	audit := NewHandler(store, nil)
 	audit.RegisterRoutes(r, auth.APIMiddleware())
-	sessionHandler, err := handlers.NewSessionHandler(store.ConfigStoreWithSessionAudit(), nil)
+	sessionHandler, err := handlers.NewSessionHandler(store.ConfigStoreWithSessionAudit(), nil, nil)
 	require.NoError(t, err)
 	sessionHandler.RegisterRoutes(r,
 		auth.APIMiddleware(), audit.ManagementAuditMiddleware(testLogger))
@@ -223,7 +223,7 @@ func TestDashboardSessionAuditLoginResponseOnAuditFailure(t *testing.T) {
 	}))
 	t.Cleanup(func() { cs.DB().Callback().Create().Remove("test:session-response") })
 	r := router.New()
-	sessionHandler, err := handlers.NewSessionHandler(store.ConfigStoreWithSessionAudit(), nil)
+	sessionHandler, err := handlers.NewSessionHandler(store.ConfigStoreWithSessionAudit(), nil, nil)
 	require.NoError(t, err)
 	sessionHandler.RegisterRoutes(r)
 	response := dashboardSessionRequest(r, "/api/session/login", `{"username":"admin","password":"session-test-password"}`, "")
@@ -320,10 +320,10 @@ func TestDashboardSessionAuditPersistsAfterReopen(t *testing.T) {
 	require.NoError(t, cs.UpdateAuthConfig(ctx, &configstore.AuthConfig{IsEnabled: true,
 		AdminUserName: schemas.NewSecretVar("persistent-admin"), AdminPassword: schemas.NewSecretVar("invalid-hash")}))
 	testLogger := bifrost.NewDefaultLogger(schemas.LogLevelError)
-	auth, err := handlers.InitAuthMiddleware(cs, nil, nil, "")
+	auth, err := handlers.InitAuthMiddleware(cs, &configstore.ClientConfig{}, nil, nil, "")
 	require.NoError(t, err)
 	r := router.New()
-	sessionHandler, err := handlers.NewSessionHandler(store.ConfigStoreWithSessionAudit(), nil)
+	sessionHandler, err := handlers.NewSessionHandler(store.ConfigStoreWithSessionAudit(), nil, nil)
 	require.NoError(t, err)
 	sessionHandler.RegisterRoutes(r,
 		auth.APIMiddleware(), NewHandler(store, nil).ManagementAuditMiddleware(testLogger))
@@ -681,7 +681,7 @@ func TestManagementRoutingAuditAfterPersistence(t *testing.T) {
 			for _, outcome := range []string{"success", "reload-error", "reload-panic", "write-error", "audit-error"} {
 				t.Run(outcome, func(t *testing.T) {
 					store, cs := testControlPlaneStore(t)
-					auth, err := handlers.InitAuthMiddleware(cs, nil, nil, "")
+					auth, err := handlers.InitAuthMiddleware(cs, &configstore.ClientConfig{}, nil, nil, "")
 					require.NoError(t, err)
 					auth.UpdateAuthConfig(&configstore.AuthConfig{
 						IsEnabled: true, AdminUserName: schemas.NewSecretVar("routing-admin"), AdminPassword: schemas.NewSecretVar(passwordHash),
@@ -789,13 +789,21 @@ type promptAuditReloader struct {
 	panicReload bool
 }
 
-func (r *promptAuditReloader) RefreshPrompts(context.Context, []string, bool, ...livestore.RefreshOption) error {
+func (r *promptAuditReloader) ReloadPrompts(context.Context, []string, ...livestore.RefreshOption) error {
 	r.calls++
 	if r.panicReload {
 		panic("prompt audit reload unavailable")
 	}
 	return nil
 }
+
+func (*promptAuditReloader) RemovePrompt(context.Context, string) error { return nil }
+
+func (*promptAuditReloader) ReloadPromptFolder(context.Context, string, ...livestore.RefreshOption) error {
+	return nil
+}
+
+func (*promptAuditReloader) RemovePromptFolder(context.Context, string) error { return nil }
 
 type promptAuditMutation struct {
 	name, method, path, body, action, resourceType, resourceID string
@@ -900,7 +908,7 @@ func TestManagementPromptAuditAfterPersistence(t *testing.T) {
 			for _, outcome := range []string{"success", "reload-panic", "write-error", "audit-error-panic"} {
 				t.Run(outcome, func(t *testing.T) {
 					store, cs := testControlPlaneStore(t)
-					auth, err := handlers.InitAuthMiddleware(cs, nil, nil, "")
+					auth, err := handlers.InitAuthMiddleware(cs, &configstore.ClientConfig{}, nil, nil, "")
 					require.NoError(t, err)
 					auth.UpdateAuthConfig(&configstore.AuthConfig{
 						IsEnabled: true, AdminUserName: schemas.NewSecretVar("prompt-admin"), AdminPassword: schemas.NewSecretVar(passwordHash),

@@ -15,7 +15,6 @@ import (
 
 	"github.com/fasthttp/router"
 	"github.com/maximhq/bifrost/core/schemas"
-	configtables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/plugins/governance"
@@ -58,7 +57,7 @@ type usageSyncRun struct {
 // VirtualKeyLifecycle keeps control-plane key changes synchronized with the
 // gateway's in-memory governance state. It is optional for isolated store tests.
 type VirtualKeyLifecycle interface {
-	ReloadVirtualKey(context.Context, string, ...livestore.RefreshOption) (*configtables.TableVirtualKey, error)
+	ReloadVirtualKey(context.Context, string, ...livestore.RefreshOption) error
 	RemoveVirtualKey(context.Context, string) error
 }
 
@@ -93,7 +92,7 @@ func (h *Handler) syncVirtualKey(ctx context.Context, virtualKeyID string) error
 	if h.lifecycle == nil {
 		return nil
 	}
-	if _, err := h.lifecycle.ReloadVirtualKey(ctx, virtualKeyID); err != nil {
+	if err := h.lifecycle.ReloadVirtualKey(ctx, virtualKeyID); err != nil {
 		if removeErr := h.lifecycle.RemoveVirtualKey(ctx, virtualKeyID); removeErr != nil {
 			return fmt.Errorf("reload failed: %v; stale key removal failed: %w", err, removeErr)
 		}

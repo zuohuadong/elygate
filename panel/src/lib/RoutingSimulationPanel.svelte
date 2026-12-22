@@ -393,7 +393,7 @@
 				<option value="">{text('新建草稿', 'New draft')}</option>
 				{#if selectedDraft && !drafts.some((item) => item.id === selectedDraft?.id)}<option value={selectedDraft.id}>{selectedDraft.name} · v{selectedDraft.revision}</option>{/if}
 				{#each drafts as item (item.id)}
-					{@const summary = selectedDraft?.id === item.id ? selectedDraft : item}
+					{const summary = $derived(selectedDraft?.id === item.id ? selectedDraft : item)}
 					<option value={item.id}>{summary.name} · v{summary.revision}</option>
 				{/each}
 			</select>
@@ -435,7 +435,7 @@
 		{:else if response}
 			<div class="result-list">
 				{#each response.results as result, index (index)}
-					<article class:failed={Boolean(result.error)}>
+					<article class={{ failed: Boolean(result.error) }}>
 						<header><h3>{result.name || `${text('样本', 'Sample')} ${index + 1}`}</h3><span class="result-state">{result.error ? text('失败', 'Failed') : result.matched ? text('已匹配', 'Matched') : text('未匹配', 'No match')}</span></header>
 						{#if result.error}<p class="field-error">{result.error}</p>{/if}
 						{#if result.decision}<dl>

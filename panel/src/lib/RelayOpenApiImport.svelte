@@ -46,13 +46,13 @@
 		useAuth = false;
 	}
 	function close(): void { invalidate(); onclose(); }
-	function showModal(dialog: HTMLDialogElement): { destroy: () => void } {
+	function showModal(dialog: HTMLDialogElement): () => void {
 		const returnFocus = document.activeElement;
 		dialog.showModal();
-		return { destroy: () => {
+		return () => {
 			dialog.close();
 			if (returnFocus instanceof HTMLElement && returnFocus.isConnected) returnFocus.focus();
-		} };
+		};
 	}
 	function containTab(event: KeyboardEvent): void {
 		if (event.key !== 'Tab') return;
@@ -116,7 +116,7 @@
 	onMount(() => () => { sequence += 1; controller?.abort(); });
 </script>
 
-<dialog class="import-dialog" aria-labelledby="relay-openapi-title" use:showModal onkeydown={containTab} oncancel={(event) => { event.preventDefault(); close(); }}>
+<dialog class="import-dialog" aria-labelledby="relay-openapi-title" {@attach showModal} onkeydown={containTab} oncancel={(event) => { event.preventDefault(); close(); }}>
 	<header><h2 id="relay-openapi-title">{text('导入 OpenAPI', 'Import OpenAPI')}</h2><Button variant="ghost" size="icon" type="button" title={text('关闭', 'Close')} aria-label={text('关闭导入', 'Close import')} onclick={close}><X size={18} aria-hidden="true" /></Button></header>
 	<form onsubmit={(event) => { event.preventDefault(); void parse(); }}>
 		<div class="source-modes" role="group" aria-label={text('文档来源', 'Document source')}>

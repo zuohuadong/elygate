@@ -300,7 +300,7 @@ func TestNotificationReceiptBasicAndSessionShareLocalAdminState(t *testing.T) {
 	hash, err := encrypt.Hash("receipt-test-only")
 	require.NoError(t, err)
 	handlers.SetLogger(bifrost.NewDefaultLogger(schemas.LogLevelError))
-	auth, err := handlers.InitAuthMiddleware(cs, nil, nil, "")
+	auth, err := handlers.InitAuthMiddleware(cs, &configstore.ClientConfig{}, nil, nil, "")
 	require.NoError(t, err)
 	auth.UpdateAuthConfig(&configstore.AuthConfig{IsEnabled: true,
 		AdminUserName: schemas.NewSecretVar("operator"), AdminPassword: schemas.NewSecretVar(hash)})

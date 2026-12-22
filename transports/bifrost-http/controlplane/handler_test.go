@@ -101,9 +101,9 @@ type recordingVirtualKeyLifecycle struct {
 	removeErr error
 }
 
-func (r *recordingVirtualKeyLifecycle) ReloadVirtualKey(_ context.Context, id string, _ ...livestore.RefreshOption) (*configtables.TableVirtualKey, error) {
+func (r *recordingVirtualKeyLifecycle) ReloadVirtualKey(_ context.Context, id string, _ ...livestore.RefreshOption) error {
 	r.reloaded = append(r.reloaded, id)
-	return nil, r.reloadErr
+	return r.reloadErr
 }
 
 func (r *recordingVirtualKeyLifecycle) RemoveVirtualKey(_ context.Context, id string) error {

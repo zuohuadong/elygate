@@ -26,6 +26,7 @@ const KEY_ADVANCED_FIELDS = [
 	'ollama_key_config',
 	'sgl_key_config',
 	'databricks_key_config',
+	'coreweave_forge_key_config',
 	'cloudflare_key_config',
 	'github_copilot_key_config',
 	'oauth_key_config',

@@ -33,17 +33,13 @@ func (h *WebRTCRealtimeHandler) SetVirtualKeyAccessChecker(checker VirtualKeyAcc
 	h.accessChecker = checker
 }
 
-// NewWebRTCRealtimeHandler creates the realtime WebRTC handler. client and config, with its client
-// config, are required.
+// NewWebRTCRealtimeHandler creates the realtime WebRTC handler. client and config are required.
 func NewWebRTCRealtimeHandler(client *bifrost.Bifrost, config *lib.Config) (*WebRTCRealtimeHandler, error) {
 	if client == nil {
 		return nil, MissingDependency("webrtc realtime", "client")
 	}
 	if config == nil {
 		return nil, MissingDependency("webrtc realtime", "config")
-	}
-	if config.ClientConfig == nil {
-		return nil, MissingDependency("webrtc realtime", "config.ClientConfig")
 	}
 	return &WebRTCRealtimeHandler{
 		client:       client,
@@ -294,7 +290,7 @@ func (h *WebRTCRealtimeHandler) runWebRTCRelay(
 	// SelectKeyForProviderRequestType and hands the relay the operator's provider key. Covers
 	// both the GA /realtime/calls and the legacy raw-SDP routes, which funnel through here.
 	if authErr := refuseUnauthenticatedRealtime(
-		h.config.ClientConfig.EnforceAuthOnInference,
+		h.config.ClientSettings().EnforceAuthOnInference,
 		bifrostCtx,
 		string(ctx.Request.Header.Peek("Authorization")),
 	); authErr != nil {
@@ -334,7 +330,7 @@ func (h *WebRTCRealtimeHandler) runWebRTCRelay(
 	// revoked sk-bf-*) is refused before any key is selected and before the SDP exchange
 	// reaches the provider.
 	if authErr := refuseUnresolvedRealtimeCredential(
-		h.config.ClientConfig.EnforceAuthOnInference,
+		h.config.ClientSettings().EnforceAuthOnInference,
 		bifrostCtx,
 		inboundToken,
 		mapped && mapping.VirtualKey != "",
@@ -348,6 +344,12 @@ func (h *WebRTCRealtimeHandler) runWebRTCRelay(
 			SendBifrostError(ctx, newRealtimeWebRTCError(fasthttp.StatusUnauthorized, "authentication_error", "virtual key access is no longer active", nil))
 			return
 		}
+	}
+	// Third admission question: a key not granted this provider or model is refused before a
+	// provider key is selected and before the SDP exchange reaches the provider.
+	if modelErr := refuseUngrantedRealtimeModel(bifrostCtx, providerKey, model); modelErr != nil {
+		SendBifrostError(ctx, modelErr)
+		return
 	}
 
 	authKey, selectedKey, err := h.resolveRealtimeWebRTCKeys(bifrostCtx, providerKey, model, inboundToken, mapping, mapped)
@@ -380,12 +382,15 @@ func (h *WebRTCRealtimeHandler) runWebRTCRelay(
 	// Normal inference computes this inside bifrost.executeRequest, which is bypassed
 	// for realtime WebRTC connections.
 	applyRealtimeRawStorageContext(bifrostCtx, h.client.ComputeRawStorageForProvider(bifrostCtx, providerKey))
+	applyRealtimeRawModeContext(bifrostCtx, h.client.RawErrorsOnlyForProvider(providerKey))
 
 	boundExchange := func(rCtx *schemas.BifrostContext, upstreamOffer string) (string, *schemas.BifrostError) {
 		return exchangeSDP(rCtx, authKey, upstreamOffer, sessionJSON)
 	}
 
 	relayCtx, relayCancel := newRealtimeRelayContext(bifrostCtx)
+	// The relay exchanges its SDP through rtProvider, and every turn derives from relayCtx.
+	recordUpstreamProcessingRegion(relayCtx, rtProvider)
 	session := bfws.NewSession(nil)
 	browserAnswer, relayErr := h.establishRelay(relayCtx, relayCancel, session, rtProvider, providerKey, model, selectedKey, sdpOffer, transcriptionSession, boundExchange)
 	if relayErr != nil {
@@ -789,8 +794,8 @@ func newRealtimeRelayContext(requestCtx *schemas.BifrostContext) (*schemas.Bifro
 		schemas.BifrostContextKeyGovernanceVirtualKeyName,
 		schemas.BifrostContextKeyGovernanceDisableContentLogging,
 		governanceVirtualKeyMetadataContextKey,
-		schemas.BifrostContextKeyGovernanceRoutingRuleID,
-		schemas.BifrostContextKeyGovernanceRoutingRuleName,
+		schemas.BifrostContextKeyModelRouterID,
+		schemas.BifrostContextKeyModelRouterName,
 		schemas.BifrostContextKeyGovernanceCustomerID,
 		schemas.BifrostContextKeyGovernanceCustomerName,
 		schemas.BifrostContextKeyGovernanceTeamID,
@@ -815,6 +820,7 @@ func newRealtimeRelayContext(requestCtx *schemas.BifrostContext) (*schemas.Bifro
 		schemas.BifrostContextKeyDisableContentLogging,
 		schemas.BifrostContextKeyCaptureRawRequest,
 		schemas.BifrostContextKeyCaptureRawResponse,
+		schemas.BifrostContextKeyCaptureRawErrorsOnly,
 		schemas.BifrostContextKeyDropRawRequestFromClient,
 		schemas.BifrostContextKeyDropRawResponseFromClient,
 	} {

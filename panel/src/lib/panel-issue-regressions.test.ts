@@ -27,7 +27,7 @@ describe('panel issue regressions', () => {
 		expect(providers).toContain('autocomplete="off" required');
 		expect(caching).toContain('<form class="vector-store-card"');
 		expect(caching).toContain('<button class="primary" type="submit"');
-		expect(routing).toContain('<form class:disabled={!proxyDraft.enabled} class="proxy-grid"');
+		expect(routing).toContain('<form class={["proxy-grid", { disabled: !proxyDraft.enabled }]}');
 	});
 
 	test('credential and caching saves synchronously reject duplicate submissions', async () => {
@@ -355,6 +355,9 @@ describe('panel issue regressions', () => {
 
 	test('mobile shell does not animate the desktop content offset', async () => {
 		const stylesheet = await Bun.file(new URL('../app.css', import.meta.url)).text();
+		expect(stylesheet).toContain("@import '@svadmin/ui/tailwind.css';");
+		expect(stylesheet).not.toContain('@svadmin/ui/app.theme.css');
+		expect(stylesheet).not.toContain('@svadmin/ui/app.css');
 		expect(stylesheet).toMatch(
 			/@media\s*\(width < 48rem\)\s*\{\s*\[data-svadmin-layout\]\s*>\s*:is\(\s*\.svadmin-sidebar-content-expanded,\s*\.svadmin-sidebar-content-collapsed\s*\)\s*\{\s*transition-property:\s*none;/,
 		);
@@ -385,7 +388,7 @@ describe('panel issue regressions', () => {
 			['ui/sheet/sheet', 'componentText(i18n, effectiveLocale, "common.close", config.localeMessages)'],
 			['ApiSettings', "i18n.t('api.keyNamePlaceholder')"],
 			['ApiSettings', '{permissionLabel(permission)}'],
-			['Layout', "e.key.toLowerCase() === 'k' || e.code === 'KeyK'"],
+			['Layout', 'evaluateLayoutGlobalKeydown(e, layoutScope)'],
 			['SecuritySettings', 'passwordChangedRecently = true'],
 			['SecuritySettings', "i18n.t('profile.passwordChangedRecently')"],
 			['SvadminLogo', 'data-svadmin-logo'],
@@ -395,6 +398,8 @@ describe('panel issue regressions', () => {
 		]) {
 			expect(await readSvadminComponent(component)).toContain(contract);
 		}
+		const layoutRuntimeHelpers = await Bun.file(`${process.cwd()}/node_modules/@svadmin/ui/dist/components/layout-runtime-helpers.js`).text();
+		expect(layoutRuntimeHelpers).toContain("e.key.toLowerCase() === 'k' || e.code === 'KeyK'");
 		const integrations = await Bun.file(`${process.cwd()}/node_modules/@svadmin/ui/dist/components/IntegrationsSettings.svelte`).text();
 		expect(integrations).toContain('onConnectionChange?:');
 		expect(integrations).toContain("i18n.t('integrations.statusProvidedByHost')");
@@ -684,7 +689,7 @@ describe('panel issue regressions', () => {
 		const source = await Bun.file(new URL('../pages/ProvidersPage.svelte', import.meta.url)).text();
 		expect(source).toContain('let modalError = $state');
 		expect(source).toContain('bind:this={networkField}');
-		expect(source).toContain('class:invalid={networkInvalid}');
+		expect(source).toContain('class={{ invalid: networkInvalid }}');
 		expect(source).toContain('基础地址填在这里');
 		expect(source).toContain('在此管理各供应商的接口密钥');
 		expect(source).not.toContain("providerKeysPage ? i18n.t('elygate.apiKeySeparateHint')");

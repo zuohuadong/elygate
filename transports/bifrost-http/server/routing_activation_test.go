@@ -130,6 +130,7 @@ func routingAdmissionFixture(t testing.TB) (*BifrostHTTPServer, *rules.Store) {
 	t.Helper()
 	logger = noopTestLogger{}
 	live := liveStoreForTest(t)
+	require.NoError(t, live.LoadRecords(t.Context(), nil))
 	plugin, err := routing.Init(t.Context(), nil, rules.NewMockLogger(), nil, live, routing.NewMockGovernance())
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })

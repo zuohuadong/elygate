@@ -11,10 +11,10 @@ import (
 
 	"github.com/fasthttp/router"
 	bifrost "github.com/maximhq/bifrost/core"
-	"github.com/maximhq/bifrost/core/relay"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/encrypt"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/handlers"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
@@ -81,7 +81,10 @@ func TestRelayLogsDeletionAuditThroughManagementRoute(t *testing.T) {
 				RequestBody: ptr("private-log-content"),
 			}})
 			require.NoError(t, err)
-			cfg := &lib.Config{ConfigStore: cs, LogsStore: logs, ClientConfig: &configstore.ClientConfig{}}
+			live, err := livestore.New()
+			require.NoError(t, err)
+			t.Cleanup(live.Close)
+			cfg := &lib.Config{ConfigStore: cs, LogsStore: logs, LiveStore: live, ClientConfig: &configstore.ClientConfig{}}
 			if tc.deleteFails {
 				cfg.LogsStore = failingRelayDeletionStore{logs}
 			}
@@ -96,7 +99,7 @@ func TestRelayLogsDeletionAuditThroughManagementRoute(t *testing.T) {
 
 			hash, err := encrypt.Hash("relay-test-password")
 			require.NoError(t, err)
-			auth, err := handlers.InitAuthMiddleware(cs, nil, nil, "")
+			auth, err := handlers.InitAuthMiddleware(cs, &configstore.ClientConfig{}, nil, nil, "")
 			require.NoError(t, err)
 			auth.UpdateAuthConfig(&configstore.AuthConfig{
 				IsEnabled: true, AdminUserName: schemas.NewSecretVar("relay-admin"),
@@ -105,7 +108,7 @@ func TestRelayLogsDeletionAuditThroughManagementRoute(t *testing.T) {
 			audit := NewHandler(store, nil)
 			routes := router.New()
 			audit.RegisterRoutes(routes, auth.APIMiddleware())
-			relayHandler, err := handlers.NewRelaysHandler(relay.NewManager(cs, nil), struct{ handlers.RelayManager }{}, cfg, struct{ handlers.GovernanceManager }{})
+			relayHandler, err := handlers.NewRelaysHandler(struct{ handlers.RelayManager }{}, cfg)
 			require.NoError(t, err)
 			relayHandler.RegisterRoutes(routes, auth.APIMiddleware(), audit.ManagementAuditMiddleware(logger))
 			relayHandler.RegisterLogRoutes(routes, auth.APIMiddleware(), audit.ManagementAuditMiddleware(logger))

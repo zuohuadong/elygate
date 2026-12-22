@@ -163,6 +163,12 @@ upstream UI.
   and complete governance audit snapshots remain separate acceptance
   boundaries. These editors do not claim complete upstream UI parity.
 
+## SVAdmin 0.93.0 / 0.153.0 & Svelte 5.63 migration boundary
+
+- On 2026-12-22 `panel/` upgraded to `@svadmin/core` `0.93.0`, `@svadmin/ui` `0.153.0`, `svelte` `5.63.0`, `svelte-check` `4.8.2`, `@sveltejs/vite-plugin-svelte` `7.4.0`, `tailwindcss` / `@tailwindcss/vite` `^4.3.5`, and `vite` `8.4.5`.
+- `panel/src/app.css` migrated from retired `@svadmin/ui/app.theme.css` to the Tailwind v4 single-entry stylesheet `@svadmin/ui/tailwind.css`, and `panel/vite.config.ts` removed `stripSvadminSourceDirective()` so `@tailwindcss/vite` scans `@svadmin/ui` component sources natively.
+- All 34 Svelte runes components in `panel/src/` migrated legacy `{@const}`, `class:`, and `use:` directives to Svelte 5.63 `{const ... = $derived(...)}`, array/object `class`, and `{@attach ...}` attachments (`567/567` unit tests + proxy test passing, `svelte-check` `0 errors, 0 warnings`, isolated `vite build` passing with zero Svelte compiler warnings).
+
 ## Upstream 2d04dd263 & SVAdmin 0.139.0 integration boundary
 
 - Panel dependencies are upgraded to `@svadmin/core` `0.84.5` and `@svadmin/ui`

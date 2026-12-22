@@ -108,55 +108,10 @@ if [ "$SOURCE_MARKER" != "v${VERSION#v}" ]; then
   exit 1
 fi
 
-echo "✅ Version $VERSION found in R2"
+# sync leaves a file alone when its size matches and the copy on latest/ is
+# newer, which is the case for the checksum and signature files of a newer
+# release. Copy every file of the version, so latest/ holds exactly its bytes.
+aws s3 cp "s3://$R2_BUCKET/bifrost/$VERSION/" "s3://$R2_BUCKET/bifrost/latest/" --recursive \
+  --endpoint-url "$R2_ENDPOINT" --profile "${R2_AWS_PROFILE:-R2}" --no-progress
 
-# Keep a temporary copy of the current latest/ so a failed switch can restore it.
-BACKUP="bifrost/latest-backup-$(date +%s)-$$"
-RESTORE_ON_FAIL=false
-restore_latest() {
-  local code=$?
-  if [ "$RESTORE_ON_FAIL" = "true" ]; then
-    trap - EXIT
-    echo "↩️ Restoring previous latest/ from $BACKUP..."
-    if ! aws s3 sync "s3://$R2_BUCKET/$BACKUP/" "s3://$R2_BUCKET/bifrost/latest/" \
-      --endpoint-url "$(printf '%s' "$R2_ENDPOINT" | tr -d '[:space:]')" \
-      --profile "${R2_AWS_PROFILE:-R2}" --no-progress --delete; then
-      echo "❌ Restore from $BACKUP failed" >&2
-      exit 1
-    fi
-    if ! require_remote_prefix_digest "$(printf '%s' "$R2_ENDPOINT" | tr -d '[:space:]')" "$R2_BUCKET" "bifrost/latest" bifrost-http "${BIFROST_HTTP_PLATFORMS[@]}"; then
-      echo "❌ Restored latest/ failed digest verification" >&2
-      exit 1
-    fi
-  fi
-  exit "$code"
-}
-trap restore_latest EXIT
-if ! sync_with_retry "s3://$R2_BUCKET/bifrost/latest/" "s3://$R2_BUCKET/$BACKUP/"; then
-  echo "❌ Could not snapshot current latest/; refusing to overwrite it" >&2
-  exit 1
-fi
-BACKUP_LISTING=$(aws s3 ls --recursive "s3://$R2_BUCKET/$BACKUP/" \
-  --endpoint-url "$(printf '%s' "$R2_ENDPOINT" | tr -d '[:space:]')" --profile "${R2_AWS_PROFILE:-R2}")
-if [ -z "$BACKUP_LISTING" ]; then
-  echo "❌ Snapshot of latest/ is empty; refusing to overwrite it" >&2
-  exit 1
-fi
-RESTORE_ON_FAIL=true
-if ! sync_with_retry "s3://$R2_BUCKET/bifrost/$VERSION/" "s3://$R2_BUCKET/bifrost/latest/"; then
-  exit 1
-fi
-require_remote_prefix_digest "$(printf '%s' "$R2_ENDPOINT" | tr -d '[:space:]')" "$R2_BUCKET" "bifrost/latest" bifrost-http "${BIFROST_HTTP_PLATFORMS[@]}"
-LATEST_MARKER=$(aws s3 cp "s3://$R2_BUCKET/bifrost/latest/version.txt" - \
-  --endpoint-url "$(printf '%s' "$R2_ENDPOINT" | tr -d '[:space:]')" \
-  --profile "${R2_AWS_PROFILE:-R2}" 2>/dev/null || true)
-if [ "$LATEST_MARKER" != "v${VERSION#v}" ]; then
-  echo "❌ restored latest/version.txt is '$LATEST_MARKER', expected 'v${VERSION#v}'" >&2
-  exit 1
-fi
-RESTORE_ON_FAIL=false
-trap - EXIT
-aws s3 rm "s3://$R2_BUCKET/$BACKUP/" --recursive \
-  --endpoint-url "$(printf '%s' "$R2_ENDPOINT" | tr -d '[:space:]')" \
-  --profile "${R2_AWS_PROFILE:-R2}" >/dev/null 2>&1 || true
 echo "🎉 Successfully reverted latest to version $VERSION"

@@ -283,7 +283,7 @@
 	<div class="workspace">
 		<aside class="skill-list">
 				<form onsubmit={(event) => { event.preventDefault(); void load(); }}><input bind:value={query} placeholder={i18n.t('elygate.search')} disabled={isSaving || isUploading || isActionBusy} /><button type="submit" disabled={isSaving || isUploading || isActionBusy}>{i18n.t('elygate.search')}</button></form>
-				{#each skills as skill (String(skill.id))}<button type="button" disabled={isSaving || isUploading || isActionBusy} class:is-active={selected?.id === skill.id} onclick={() => void selectSkill(skill)}><strong>{String(skill.name)}</strong><span>v{String(skill.latest_version ?? '—')} · {Number(skill.file_count ?? 0)} {i18n.t('elygate.files')}</span></button>{:else}<p>{isLoading ? i18n.t('elygate.loading') : i18n.t('elygate.empty')}</p>{/each}
+				{#each skills as skill (String(skill.id))}<button type="button" disabled={isSaving || isUploading || isActionBusy} class={{ "is-active": selected?.id === skill.id }} onclick={() => void selectSkill(skill)}><strong>{String(skill.name)}</strong><span>v{String(skill.latest_version ?? '—')} · {Number(skill.file_count ?? 0)} {i18n.t('elygate.files')}</span></button>{:else}<p>{isLoading ? i18n.t('elygate.loading') : i18n.t('elygate.empty')}</p>{/each}
 		</aside>
 		<main class="editor">
 			<form onsubmit={(event) => { event.preventDefault(); void save(); }}>

@@ -8,7 +8,6 @@ import (
 
 	"github.com/fasthttp/router"
 	"github.com/maximhq/bifrost/framework/configstore"
-	configtables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/stretchr/testify/require"
 )
@@ -18,8 +17,8 @@ type routingReleaseHTTPActivator struct {
 	calls int
 }
 
-func (a *routingReleaseHTTPActivator) ReloadVirtualKey(context.Context, string, ...livestore.RefreshOption) (*configtables.TableVirtualKey, error) {
-	return nil, nil
+func (a *routingReleaseHTTPActivator) ReloadVirtualKey(context.Context, string, ...livestore.RefreshOption) error {
+	return nil
 }
 
 func (a *routingReleaseHTTPActivator) RemoveVirtualKey(context.Context, string) error {

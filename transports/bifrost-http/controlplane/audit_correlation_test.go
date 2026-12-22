@@ -172,7 +172,7 @@ func TestAuditCorrelationNativeMutationRoutes(t *testing.T) {
 	handlers.SetLogger(testLogger)
 	hash, err := encrypt.Hash("audit-correlation-test-password")
 	require.NoError(t, err)
-	auth, err := handlers.InitAuthMiddleware(cs, nil, nil, "")
+	auth, err := handlers.InitAuthMiddleware(cs, &configstore.ClientConfig{}, nil, nil, "")
 	require.NoError(t, err)
 	auth.UpdateAuthConfig(&configstore.AuthConfig{
 		IsEnabled: true, AdminUserName: schemas.NewSecretVar("admin"), AdminPassword: schemas.NewSecretVar(hash),

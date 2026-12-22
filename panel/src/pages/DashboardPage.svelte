@@ -470,16 +470,16 @@
 
 	<nav class="tabs" aria-label={i18n.t('elygate.dashboard')}>
 		{#each [['overview', 'elygate.overview'], ['providers', 'elygate.providerUsage'], ['models', 'elygate.modelRankings'], ['mcp', 'elygate.mcpUsage'], ['dimensions', 'elygate.governanceRankings']] as item (item[0])}
-			<button type="button" class:is-active={tab === item[0]} onclick={() => (tab = item[0] as DashboardTab)}>{i18n.t(item[1])}</button>
+			<button type="button" class={{ "is-active": tab === item[0] }} onclick={() => (tab = item[0] as DashboardTab)}>{i18n.t(item[1])}</button>
 		{/each}
 	</nav>
 
 	{#if tab === 'overview'}
 		<div class="chart-grid">
 			{#each overviewCharts as chart (chart.labelKey)}
-				{@const chartStats = seriesStats(chartValues(chart.buckets, chart.key))}
-				{@const active = activeBucket(chart)}
-				{@const point = activePoint(chart)}
+				{const chartStats = $derived(seriesStats(chartValues(chart.buckets, chart.key)))}
+				{const active = $derived(activeBucket(chart))}
+				{const point = $derived(activePoint(chart))}
 				<article class="chart-card">
 					<div class="chart-meta">
 						<div><span>{i18n.t(chart.labelKey)}</span><strong>{chart.format(chart.aggregate ? chart.aggregate(chart.buckets) : chartTotal(chart.buckets, chart.key))}</strong></div>
@@ -569,8 +569,8 @@
 						<p>{text('基于真实模型排行计算占比', 'Share computed from real model rankings')}</p>
 					</div>
 					<div class="toggle-group" role="group" aria-label={text('占比维度', 'Share metric')}>
-						<button type="button" class:is-active={modelShareMetric === 'cost'} onclick={() => (modelShareMetric = 'cost')}>{i18n.t('elygate.totalCost')}</button>
-						<button type="button" class:is-active={modelShareMetric === 'tokens'} onclick={() => (modelShareMetric = 'tokens')}>{i18n.t('elygate.tokenUsage')}</button>
+						<button type="button" class={{ "is-active": modelShareMetric === 'cost' }} onclick={() => (modelShareMetric = 'cost')}>{i18n.t('elygate.totalCost')}</button>
+						<button type="button" class={{ "is-active": modelShareMetric === 'tokens' }} onclick={() => (modelShareMetric = 'tokens')}>{i18n.t('elygate.tokenUsage')}</button>
 					</div>
 				</header>
 				{#if modelDonutSegments.length}
@@ -647,7 +647,7 @@
 	{:else}
 		<div class="dimension-picker">
 			{#each ['team', 'user', 'virtual_key', 'customer', 'business_unit'] as item (item)}
-				<button type="button" class:is-active={dimension === item} onclick={() => (dimension = item)}>{i18n.t(`elygate.dimension.${item}`)}</button>
+				<button type="button" class={{ "is-active": dimension === item }} onclick={() => (dimension = item)}>{i18n.t(`elygate.dimension.${item}`)}</button>
 			{/each}
 		</div>
 		<div class="ranking-stack">

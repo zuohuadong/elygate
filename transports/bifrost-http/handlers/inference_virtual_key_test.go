@@ -9,7 +9,7 @@ import (
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
-	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/framework/livestore/livestoretest"
 	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/stretchr/testify/require"
@@ -45,12 +45,22 @@ func (a *virtualKeyHTTPTestAccount) GetConfigForMCPClientByName(string) (*schema
 	return nil, errors.New("MCP client config must not be selected for a rejected virtual key")
 }
 
+func (a *virtualKeyHTTPTestAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, error) {
+	return nil, errors.New("agent config must not be selected")
+}
+
+func (a *virtualKeyHTTPTestAccount) GetConfiguredAgents() ([]string, error) { return nil, nil }
+
+func (a *virtualKeyHTTPTestAccount) GetConfigForRelay(string) (*schemas.RelayConfig, error) {
+	return nil, errors.New("relay config must not be selected")
+}
+
+func (a *virtualKeyHTTPTestAccount) GetConfiguredRelays() ([]string, error) { return nil, nil }
+
 func TestChatCompletionRejectsForgedVirtualKeyBeforeProviderSelection(t *testing.T) {
 	account := &virtualKeyHTTPTestAccount{}
 	logger := governance.NewMockLogger()
-	live, err := livestore.New()
-	require.NoError(t, err)
-	t.Cleanup(live.Close)
+	live := livestoretest.WithClientSettings(t, configstore.ClientConfig{EnforceAuthOnInference: false})
 	store, err := governance.NewLocalGovernanceStore(
 		t.Context(),
 		logger,
@@ -59,10 +69,9 @@ func TestChatCompletionRejectsForgedVirtualKeyBeforeProviderSelection(t *testing
 		nil,
 	)
 	require.NoError(t, err)
-	vkMandatory := false
 	plugin, err := governance.InitFromStore(
 		t.Context(),
-		&governance.Config{IsVkMandatory: &vkMandatory},
+		&governance.Config{},
 		logger,
 		store,
 		nil,

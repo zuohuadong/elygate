@@ -540,8 +540,8 @@
 			<table><thead><tr><th>{i18n.t('elygate.providerName')}</th><th>{i18n.t('elygate.status')}</th><th>{i18n.t('elygate.baseUrl')}</th><th>{i18n.t('elygate.headerDisguiseColumn')}</th><th>{i18n.t('elygate.actions')}</th></tr></thead>
 			<tbody>
 			{#each providers as provider (stringValue(provider, 'name'))}
-				{@const detection = providerHeaderDetection(provider)}
-					<tr><td><strong>{stringValue(provider, 'name')}</strong></td><td title={stringValue(provider, 'description')}>{providerStatusLabel(stringValue(provider, 'provider_status'))}</td><td>{stringValue((provider.network_config as JsonRecord | undefined) ?? {}, 'base_url') || '—'}</td><td title={detection.headerNames.join(', ')}><span class="disguise-badge" class:active={detection.presetId !== null || detection.managedHeaderNames.length > 0}>{detectionBadgeLabel(detection)}</span></td><td class="actions"><button type="button" disabled={hasActiveMutation()} onclick={() => openEdit(provider)}>{i18n.t('elygate.edit')}</button><button type="button" disabled={hasActiveMutation()} onclick={() => void openKeys(provider)}>{i18n.t('elygate.manageKeys')}</button><button class="danger" type="button" disabled={hasActiveMutation()} onclick={() => void removeProvider(provider)}>{i18n.t('elygate.delete')}</button></td></tr>
+				{const detection = $derived(providerHeaderDetection(provider))}
+					<tr><td><strong>{stringValue(provider, 'name')}</strong></td><td title={stringValue(provider, 'description')}>{providerStatusLabel(stringValue(provider, 'provider_status'))}</td><td>{stringValue((provider.network_config as JsonRecord | undefined) ?? {}, 'base_url') || '—'}</td><td title={detection.headerNames.join(', ')}><span class={["disguise-badge", { active: detection.presetId !== null || detection.managedHeaderNames.length > 0 }]}>{detectionBadgeLabel(detection)}</span></td><td class="actions"><button type="button" disabled={hasActiveMutation()} onclick={() => openEdit(provider)}>{i18n.t('elygate.edit')}</button><button type="button" disabled={hasActiveMutation()} onclick={() => void openKeys(provider)}>{i18n.t('elygate.manageKeys')}</button><button class="danger" type="button" disabled={hasActiveMutation()} onclick={() => void removeProvider(provider)}>{i18n.t('elygate.delete')}</button></td></tr>
 			{:else}<tr><td colspan="5" class="empty">{i18n.t('elygate.noResults')}</td></tr>{/each}
 			</tbody></table>
 		</div>
@@ -565,8 +565,8 @@
 					{#each headerPresets as preset (preset.id)}
 						<button
 							type="button"
-							class="disguise-pill"
-							class:selected={modalHeaderDetection.presetId === preset.id || (modalHeaderDetection.presetId === 'codex' && preset.id === 'codex' && !modalHeaderDetection.exactValueMatch)}
+							class={["disguise-pill", { selected: modalHeaderDetection.presetId === preset.id || (modalHeaderDetection.presetId === 'codex' && preset.id === 'codex' && !modalHeaderDetection.exactValueMatch) }]}
+							
 							title={i18n.locale === 'zh-CN' ? preset.description_zh : preset.description_en}
 							disabled={hasActiveMutation()}
 							onclick={() => applyDisguisePreset(preset)}
@@ -576,7 +576,7 @@
 				{#if presetNotice}<small class="disguise-notice" role="status">{presetNotice}</small>{/if}
 				{#if modalHeaderDetection.hasRedactedValues}<small class="disguise-redacted">{i18n.t('elygate.headerDisguiseRedactedHint')}</small>{/if}
 			</div>
-			<label>{i18n.t('elygate.networkConfig')}<textarea class:invalid={networkInvalid} bind:this={networkField} bind:value={providerForm.network} rows="5"></textarea>{#if networkInvalid}<small class="field-error" role="alert">{modalError}</small>{:else}<small>{text('基础地址填在这里，例如 https://token.sensenova.cn（不要带 /v1，系统会自动补齐）；填写完整接口地址会导致请求路径重复。', 'Enter the base URL here, for example https://token.sensenova.cn (do not include /v1; it is appended automatically).')}</small>{/if}</label><label>{i18n.t('elygate.proxyConfig')}<textarea bind:value={providerForm.proxy} rows="3"></textarea></label>
+			<label>{i18n.t('elygate.networkConfig')}<textarea class={{ invalid: networkInvalid }} bind:this={networkField} bind:value={providerForm.network} rows="5"></textarea>{#if networkInvalid}<small class="field-error" role="alert">{modalError}</small>{:else}<small>{text('基础地址填在这里，例如 https://token.sensenova.cn（不要带 /v1，系统会自动补齐）；填写完整接口地址会导致请求路径重复。', 'Enter the base URL here, for example https://token.sensenova.cn (do not include /v1; it is appended automatically).')}</small>{/if}</label><label>{i18n.t('elygate.proxyConfig')}<textarea bind:value={providerForm.proxy} rows="3"></textarea></label>
 				<label>{i18n.t('elygate.customConfig')}<textarea bind:value={providerForm.custom} rows="3"></textarea><small>{i18n.t('elygate.providerCustomHint')}</small></label><label>{i18n.t('elygate.openaiConfig')}<textarea bind:value={providerForm.openai} rows="2"></textarea><small>{i18n.t('elygate.providerOpenAIHint')}</small></label>
 			<div class="checks"><label><input type="checkbox" bind:checked={providerForm.sendBackRequest} /> {i18n.t('elygate.sendBackRawRequest')}</label><label><input type="checkbox" bind:checked={providerForm.sendBackResponse} /> {i18n.t('elygate.sendBackRawResponse')}</label><label><input type="checkbox" bind:checked={providerForm.storeRaw} /> {i18n.t('elygate.storeRawRequestResponse')}</label></div>
 			<footer><button type="button" disabled={hasActiveMutation()} onclick={() => { if (!hasActiveMutation()) modal = null; }}>{i18n.t('elygate.cancel')}</button><button class="primary" type="submit" disabled={hasActiveMutation()}>{i18n.t('elygate.save')}</button></footer>

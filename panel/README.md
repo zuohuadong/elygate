@@ -5,14 +5,14 @@ contracts and capability boundaries are documented in [PARITY.md](PARITY.md).
 
 ## SVAdmin Dependencies
 
-Versions verified against `@svadmin` releases on 2026-12-05:
+Versions verified against `@svadmin` releases on 2026-12-22:
 
 | Package | Version |
 | --- | --- |
-| `@svadmin/core` | `0.84.5` |
-| `@svadmin/ui` | `0.139.0` |
+| `@svadmin/core` | `0.93.0` |
+| `@svadmin/ui` | `0.153.0` |
 
-The UI peer dependency aligns with `@svadmin/core` `0.84.5`. Both packages share
+The UI peer dependency aligns with `@svadmin/core` `0.93.0`. Both packages share
 the panel's Svelte and TanStack Query instances; keep the Vite dependency
 optimization exclusions when upgrading.
 

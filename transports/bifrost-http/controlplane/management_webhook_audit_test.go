@@ -92,7 +92,7 @@ func TestManagementWebhookAuditAfterPersistence(t *testing.T) {
 			t.Run(mutation.name+"/"+fault, func(t *testing.T) {
 				ctx := t.Context()
 				store, cs := testControlPlaneStore(t)
-				auth, err := handlers.InitAuthMiddleware(cs, nil, nil, "")
+				auth, err := handlers.InitAuthMiddleware(cs, &configstore.ClientConfig{}, nil, nil, "")
 				require.NoError(t, err)
 				auth.UpdateAuthConfig(&configstore.AuthConfig{
 					IsEnabled: true, AdminUserName: schemas.NewSecretVar("webhook-admin"),
@@ -134,7 +134,7 @@ func TestManagementWebhookAuditAfterPersistence(t *testing.T) {
 				webhookHandler, err := handlers.NewWebhookHandler(webhookAuditRouteManager{cfg, fault}, cfg, nil)
 				require.NoError(t, err)
 				webhookHandler.RegisterRoutes(routes,
-					handlers.RecoveryMiddleware(handlers.NewCorsMiddleware(&lib.Config{})),
+					handlers.RecoveryMiddleware(handlers.NewCorsMiddleware(cfg)),
 					auth.APIMiddleware(), audit.ManagementAuditMiddleware(logger))
 				mutationAuth := authorization
 				if fault == "unauthorized" {

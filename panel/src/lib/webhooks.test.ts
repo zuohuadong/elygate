@@ -57,7 +57,7 @@ describe('webhook management helpers', () => {
 		const source = await Bun.file(new URL('../pages/WebhooksPage.svelte', import.meta.url)).text();
 		expect(source).toContain('min-width: 980px');
 		expect(source).toContain('.deliveries table { min-width: 1120px; }');
-		expect(source).toContain('class="table-wrap endpoints-table"');
+		expect(source).toContain('class={["table-wrap endpoints-table", { loading: isLoading }]}');
 		expect(source).toContain('.deliveries th:nth-child(8) { width: 12%; }');
 		expect(source).toContain("text('来源 ID', 'Source ID')");
 		expect(source).toContain('displayValue(delivery.resource_id || delivery.request_id)');

@@ -226,10 +226,10 @@
 				</Button>
 			{/if}
 			<div class="mode-switch" role="group" aria-label={i18n.t('elygate.config')}>
-				<button type="button" class:is-active={mode === 'form'} aria-pressed={mode === 'form'} onclick={() => switchMode('form')} disabled={isLoading || isSaving}>
+				<button type="button" class={{ "is-active": mode === 'form' }} aria-pressed={mode === 'form'} onclick={() => switchMode('form')} disabled={isLoading || isSaving}>
 					{i18n.t('elygate.formMode')}
 				</button>
-				<button type="button" class:is-active={mode === 'json'} aria-pressed={mode === 'json'} onclick={() => switchMode('json')} disabled={isLoading || isSaving}>
+				<button type="button" class={{ "is-active": mode === 'json' }} aria-pressed={mode === 'json'} onclick={() => switchMode('json')} disabled={isLoading || isSaving}>
 					{i18n.t('elygate.jsonMode')}
 				</button>
 			</div>
@@ -242,7 +242,7 @@
 
 	<div class="status-grid" aria-label={i18n.t('elygate.connectionStatus')}>
 		{#each statusItems as item (item.key)}
-			<a class="status-item" class:is-link={Boolean(item.href)} href={item.href ?? undefined}>
+			<a class={["status-item", { "is-link": Boolean(item.href) }]} href={item.href ?? undefined}>
 				<span class={['dot', item.ok === true ? 'ok' : item.ok === false ? 'off' : 'unknown']}></span>
 				<span class="status-name">{i18n.t(`elygate.conn.${item.key}`)}</span>
 				<strong class={item.ok === true ? 'ok-text' : item.ok === false ? 'off-text' : 'unknown-text'}>

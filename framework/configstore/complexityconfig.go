@@ -1243,7 +1243,7 @@ func (h ComplexityAnalyzerConfigHashes) Equal(other ComplexityAnalyzerConfigHash
 
 // ComplexityAnalyzerConfig is the persisted runtime configuration for the complexity analyzer.
 type ComplexityAnalyzerConfig struct {
-	TierBoundaries ComplexityTierBoundaries        `json:"tier_boundaries"`
+	TierBoundaries ComplexityTierBoundaries        `json:"tier_boundaries,omitzero"`
 	Keywords       ComplexityEditableKeywordConfig `json:"keywords"`
 	// Classifier selects the primary complexity classifier. An omitted value
 	// defaults to semantic for compatibility with existing configurations.
