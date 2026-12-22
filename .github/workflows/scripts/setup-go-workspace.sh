@@ -3,25 +3,28 @@ set -euo pipefail
 
 export GOTOOLCHAIN=auto
 
-# If go.work exists, skip
+# Refresh the Go version from the existing members without changing a developer's
+# module selection when upstream raises its minimum toolchain requirement.
 if [ -f "go.work" ]; then
-  echo "🔍 Go workspace already exists, skipping initialization"
-  return
+  echo "🔍 Go workspace already exists, refreshing its Go directive"
+  go work use
+  if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    exit 0
+  fi
+  return 0
 fi
-
 
 # Setup Go workspace for CI
 # Usage: source setup-go-workspace.sh
 echo "🔧 Setting up Go workspace..."
-if [ -f "go.work" ]; then
-  echo "✅ Go workspace already exists, skipping init"
-  return 0 2>/dev/null || exit 0
-fi
 go work init
 go work use ./core
 go work use ./framework
 go work use ./transports
 go work use ./cli
+# The Warp runner builds tests/cmd/seed/warpseed inside the workspace; its own go.sum
+# does not cover framework's dependencies, so it cannot build with GOWORK=off.
+go work use ./tests/cmd/seed
 # Discover plugin modules instead of listing them, so a newly added plugin
 # never needs a matching CI edit. test-all-plugins.sh globs plugins/*/go.mod
 # the same way, so the two lists cannot drift apart.

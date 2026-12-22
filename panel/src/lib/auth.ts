@@ -1,7 +1,8 @@
 import type { AuthActionResult, AuthProvider, CheckResult, Identity } from '@svadmin/core';
-import { getSessionStatus, requestJson } from './api';
+import { ApiError, getSessionStatus, requestJson } from './api';
 import { formatBrandText, resolveBranding } from './branding';
 import type { ElygateLocale } from './i18n';
+import { clearRoutingDraftRecovery } from './routing-drafts';
 
 const authCopy = {
 	'zh-CN': {
@@ -13,6 +14,7 @@ const authCopy = {
 		adminName: '管理员',
 		userRole: '用户',
 		invalidCredentials: '用户名或密码错误',
+		logoutFailed: '安全退出失败，请重试。',
 	},
 	en: {
 		loginRequired: 'Enter a username and password',
@@ -23,6 +25,7 @@ const authCopy = {
 		adminName: 'Administrator',
 		userRole: 'User',
 		invalidCredentials: 'Invalid username or password',
+		logoutFailed: 'Sign-out failed. Please try again.',
 	},
 } as const;
 
@@ -50,6 +53,7 @@ export function createBifrostAuthProvider(
 			const password = typeof params.password === 'string' ? params.password : '';
 			if (!username || !password) return failed(authLabel(getLocale(), 'loginRequired'));
 
+			clearRoutingDraftRecovery();
 			try {
 				await requestJson('/api/session/login', {
 					method: 'POST',
@@ -63,10 +67,13 @@ export function createBifrostAuthProvider(
 		},
 
 		async logout(): Promise<AuthActionResult> {
+			clearRoutingDraftRecovery();
 			try {
 				await requestJson('/api/session/logout', { method: 'POST' });
-			} catch {
-				// 即使服务端会话已过期，也应让前端回到登录页。
+			} catch (error) {
+				if (!(error instanceof ApiError && error.status === 401)) {
+					return failed(authLabel(getLocale(), 'logoutFailed'));
+				}
 			}
 			return { success: true, redirectTo: '/login' };
 		},
@@ -76,6 +83,7 @@ export function createBifrostAuthProvider(
 				const status = await getSessionStatus();
 				resolveBranding(status as unknown as Record<string, unknown>);
 				if (status.is_auth_enabled && status.has_valid_token) return { authenticated: true };
+				clearRoutingDraftRecovery();
 				return {
 					authenticated: false,
 					redirectTo: '/login',
@@ -86,6 +94,7 @@ export function createBifrostAuthProvider(
 					},
 				};
 			} catch (error) {
+				clearRoutingDraftRecovery();
 				return {
 					authenticated: false,
 					redirectTo: '/login',
@@ -96,7 +105,10 @@ export function createBifrostAuthProvider(
 
 		async getIdentity(): Promise<Identity | null> {
 			const status = await getSessionStatus();
-			if (!status.is_auth_enabled || !status.has_valid_token) return null;
+			if (!status.is_auth_enabled || !status.has_valid_token) {
+				clearRoutingDraftRecovery();
+				return null;
+			}
 			return { id: 'admin', name: authLabel(getLocale(), 'adminName'), role: authLabel(getLocale(), 'userRole') };
 		},
 	};

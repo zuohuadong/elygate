@@ -1,10 +1,10 @@
 # Default named context for OSS builds. Buildx can replace this stage with
 # --build-context enterprise_panel=/path/to/private-panel-module.
-FROM scratch AS enterprise_panel
+FROM scratch AS enterprise_panel_fallback
 COPY panel/src/enterprise-fallback/index.ts /index.ts
 
 # --- UI Build Stage: Build the Svelte svadmin panel ---
-  FROM --platform=$BUILDPLATFORM oven/bun:1.3.14-alpine@sha256:5acc90a93e91ff07bf72aa90a7c9f0fa189765aec90b47bdbf2152d2196383c0 AS ui-builder
+  FROM --platform=$BUILDPLATFORM oven/bun:1.4.4-alpine@sha256:4cf82f5686b196504fe119db3fcd9185b191f82ece82c40680e597228ec6070a AS ui-builder
   WORKDIR /app
 
   # Apply latest alpine security patches before installing packages
@@ -14,7 +14,6 @@ COPY panel/src/enterprise-fallback/index.ts /index.ts
 
   # Install panel dependencies before copying source to preserve the dependency layer.
   COPY panel/package.json panel/bun.lock ./
-  COPY panel/patches ./patches
   RUN bun install --frozen-lockfile
 
   COPY panel/ ./
@@ -23,7 +22,7 @@ COPY panel/src/enterprise-fallback/index.ts /index.ts
   # The named context is isolated from the default repository context and is
   # only present in this build stage. Enterprise jobs point the path argument
   # at /opt/elygate-enterprise-panel/index.ts.
-  COPY --from=enterprise_panel / /opt/elygate-enterprise-panel/
+  COPY --from=enterprise_panel_fallback / /opt/elygate-enterprise-panel/
 
   # Build and type-check without the local copy-build step; the next stage embeds out/.
   ARG BIFROST_ENTERPRISE_PANEL_PATH
@@ -34,7 +33,7 @@ COPY panel/src/enterprise-fallback/index.ts /index.ts
 
   # --- Go Build Stage: Compile the Go binary ---
   # Go and runtime stages intentionally use BuildKit's target platform.
-  FROM golang:1.27.0-alpine3.24@sha256:4c9fe60190a2a3350ddc51de80d0224b8a6698d12bdfc999fee45ea9d6c46dbc AS builder
+  FROM golang:1.27.4-alpine3.24@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS builder
   WORKDIR /app
 
   # Install dependencies including gcc for CGO and sqlite (with latest security patches)
@@ -43,8 +42,11 @@ COPY panel/src/enterprise-fallback/index.ts /index.ts
       apk upgrade --no-cache && \
       apk add --no-cache gcc musl-dev sqlite-dev binutils binutils-gold
 
-  # Set environment for CGO-enabled build (required for go-sqlite3)
-  ENV CGO_ENABLED=1 GOOS=linux GOWORK=/app/go.work
+  # Set environment for CGO-enabled build (required for go-sqlite3). The
+  # sqlite-vec C source re-typedefs the BSD u_int*_t aliases, which musl does not
+  # define without _GNU_SOURCE; map them to the stdint names it already has.
+  ENV CGO_ENABLED=1 GOOS=linux GOWORK=/app/go.work \
+      CGO_CFLAGS="-O2 -g -Du_int8_t=uint8_t -Du_int16_t=uint16_t -Du_int64_t=uint64_t"
 
   # Seed a minimal workspace from module manifests so dependency download stays
   # cacheable while the binary still compiles the exact monorepo sources below.
@@ -121,7 +123,7 @@ COPY panel/src/enterprise-fallback/index.ts /index.ts
   RUN test -f /app/main || (echo "Build failed" && exit 1)
 
   # --- Runtime Stage: Minimal runtime image ---
-  FROM alpine:3.23.5@sha256:fd791d74b68913cbb027c6546007b3f0d3bc45125f797758156952bc2d6daf40
+  FROM alpine:3.23.7@sha256:ff7f0c727dd796aa36787bfcd9a64bf35a6ce72a73451b3359fde849b6703d63
   WORKDIR /app
 
   # Install runtime dependencies for CGO-enabled binary
@@ -186,8 +188,9 @@ COPY panel/src/enterprise-fallback/index.ts /index.ts
   # Health check for container status monitoring
   # Uses busybox wget (built into alpine) instead of the standalone wget package
   # to avoid CVE-2025-69194; busybox wget supports -q/-O but not --no-verbose/--tries.
+  # The entrypoint records the port it listens on (after PORT and --port) in /tmp/bifrost.port; probe that, falling back to PORT then APP_PORT.
   HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
-    CMD wget -q -O /dev/null http://127.0.0.1:${APP_PORT}/health || exit 1
+    CMD wget -q -O /dev/null "http://127.0.0.1:$(cat "${BIFROST_PORT_FILE:-/tmp/bifrost.port}" 2>/dev/null || echo "${PORT:-${APP_PORT}}")/health" || exit 1
 
   # Use entrypoint script that handles volume permissions and argument processing
   ENTRYPOINT ["/app/docker-entrypoint.sh"]

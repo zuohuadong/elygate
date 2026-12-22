@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+
+source "$(dirname "$0")/semver.sh"
+source "$(dirname "$0")/r2-bucket.sh"
+source "$(dirname "$0")/release-artifacts.sh"
 set -euo pipefail
 
 # Upload CLI builds to R2 with retry logic
@@ -9,10 +13,11 @@ if [[ $# -ne 1 ]]; then
   exit 1
 fi
 CLI_TAG="$1"
-# Validate tag format: must be cli/vX.Y.Z or cli/vX.Y.Z-prerelease
-if [[ ! "$CLI_TAG" =~ ^cli/v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.]+)?$ ]]; then
+VERSION_PART="${CLI_TAG#cli/v}"
+if [[ "$CLI_TAG" != cli/v* ]] || ! is_semver "$VERSION_PART"; then
   echo "❌ Invalid tag format: $CLI_TAG"
   echo "   Expected format: cli/vX.Y.Z or cli/vX.Y.Z-prerelease (e.g., cli/v1.0.0, cli/v1.0.0-rc.1)"
+  echo "   Build metadata (+...) is not supported: Docker and R2 tags cannot carry '+'."
   exit 1
 fi
 if [[ ! -d "./dist" ]]; then
@@ -20,7 +25,10 @@ if [[ ! -d "./dist" ]]; then
   exit 1
 fi
 : "${R2_ENDPOINT:?R2_ENDPOINT env var is required}"
-: "${R2_BUCKET:?R2_BUCKET env var is required}"
+validate_r2_bucket
+
+# Every release platform must be present with a matching checksum.
+require_platform_dist ./dist bifrost "${CLI_PLATFORMS[@]}"
 
 # Strip 'cli/' prefix from version
 VERSION_ONLY=${CLI_TAG#cli/v}
@@ -63,6 +71,11 @@ upload_with_retry() {
 # Upload to versioned path
 if ! upload_with_retry "./dist/" "s3://$R2_BUCKET/bifrost-cli/$CLI_VERSION/"; then
   exit 1
+fi
+
+if [[ "${SKIP_LATEST_UPLOAD:-false}" == "true" ]]; then
+  echo "⏭️ Skipping latest/ upload; it is published after the GitHub release exists"
+  exit 0
 fi
 
 # Check if this is a prerelease version (semver: presence of a hyphen denotes pre-release)

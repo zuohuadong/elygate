@@ -1,5 +1,5 @@
 # --- UI Build Stage: Build the Svelte svadmin panel ---
-FROM oven/bun:1.3.14-alpine@sha256:5acc90a93e91ff07bf72aa90a7c9f0fa189765aec90b47bdbf2152d2196383c0 AS ui-builder
+FROM oven/bun:1.4.4-alpine@sha256:4cf82f5686b196504fe119db3fcd9185b191f82ece82c40680e597228ec6070a AS ui-builder
 WORKDIR /app
 
 # Apply latest alpine security patches before installing packages
@@ -9,7 +9,6 @@ RUN if [ -n "$APK_MIRROR" ]; then sed -i "s#https\?://dl-cdn.alpinelinux.org/alp
 
 # Install panel dependencies before copying source to preserve the dependency layer.
 COPY panel/package.json panel/bun.lock ./
-COPY panel/patches ./patches
 RUN bun install --frozen-lockfile
 
 COPY panel/ ./
@@ -19,7 +18,7 @@ COPY docs/ /docs/
 RUN bunx vite build && bun run check
 
 # --- Go Build Stage: Compile the Go binary ---
-FROM golang:1.27.0-alpine3.24@sha256:4c9fe60190a2a3350ddc51de80d0224b8a6698d12bdfc999fee45ea9d6c46dbc AS builder
+FROM golang:1.27.4-alpine3.24@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS builder
 WORKDIR /app
 
 # Install dependencies including gcc for CGO and sqlite (with latest security patches)
@@ -28,8 +27,11 @@ RUN if [ -n "$APK_MIRROR" ]; then sed -i "s#https\?://dl-cdn.alpinelinux.org/alp
     apk upgrade --no-cache && \
     apk add --no-cache gcc musl-dev sqlite-dev binutils binutils-gold
 
-# Set environment for CGO-enabled build (required for go-sqlite3)
-ENV CGO_ENABLED=1 GOOS=linux GOWORK=/app/go.work
+# Set environment for CGO-enabled build (required for go-sqlite3). The
+# sqlite-vec C source re-typedefs the BSD u_int*_t aliases, which musl does not
+# define without _GNU_SOURCE; map them to the stdint names it already has.
+ENV CGO_ENABLED=1 GOOS=linux GOWORK=/app/go.work \
+    CGO_CFLAGS="-O2 -g -Du_int8_t=uint8_t -Du_int16_t=uint16_t -Du_int64_t=uint64_t"
 
 # Seed a minimal workspace from module manifests so dependency download stays
 # cacheable while the binary still compiles the exact monorepo sources below.
@@ -122,9 +124,9 @@ LABEL name="maximhq/bifrost" \
 
 WORKDIR /app
 
-# The binary is fully static, so no C runtime libraries are needed.
-# Only ca-certificates (HTTPS to LLM providers) and curl (health check) are required.
-RUN microdnf install -y ca-certificates && \
+# The binary is fully static, so no C runtime libraries are needed. git is required
+# by the Skills marketplace (the server only registers those routes when git exists).
+RUN microdnf install -y ca-certificates git && \
     microdnf clean all
 
 # Required for Red Hat certification: license file must live under /licenses
@@ -177,8 +179,9 @@ EXPOSE $APP_PORT
 # curl-minimal is pre-installed in ubi9-minimal and is a drop-in for curl.
 # start-period is raised to 15s to allow the Go service time to run migrations
 # before the first liveness probe fires.
+# The entrypoint records the port it listens on (after PORT and --port) in /tmp/bifrost.port; probe that, falling back to PORT then APP_PORT.
 HEALTHCHECK --interval=30s --timeout=10s --start-period=15s --retries=3 \
-  CMD curl-minimal -f -s http://127.0.0.1:${APP_PORT}/health || exit 1
+  CMD curl-minimal -f -s "http://127.0.0.1:$(cat "${BIFROST_PORT_FILE:-/tmp/bifrost.port}" 2>/dev/null || echo "${PORT:-${APP_PORT}}")/health" || exit 1
 
 ENTRYPOINT ["/app/docker-entrypoint.sh"]
 CMD ["/app/main"]

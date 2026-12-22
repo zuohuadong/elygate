@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+
+source "$(dirname "$0")/r2-bucket.sh"
+source "$(dirname "$0")/release-artifacts.sh"
+source "$(dirname "$0")/release-state.sh"
+source "$(dirname "$0")/semver.sh"
 set -euo pipefail
 
 # Overwrite latest with a specific version from R2
@@ -10,14 +15,36 @@ if [[ $# -ne 1 ]]; then
 fi
 
 VERSION="$1"
-# Ensure version starts with 'v'
 if [[ ! "$VERSION" =~ ^v ]]; then
   VERSION="v${VERSION}"
+fi
+if ! is_semver "${VERSION#v}" || [[ "$VERSION" == *-* ]] || [[ "$VERSION" == *+* ]]; then
+  echo "❌ Invalid or non-stable version '$VERSION'; latest requires a stable vX.Y.Z" >&2
+  exit 1
+fi
+: "${GH_TOKEN:?GH_TOKEN env var is required to verify the release before rollback}"
+if ! git rev-parse -q --verify "refs/tags/transports/${VERSION}" >/dev/null; then
+  echo "❌ Git tag transports/${VERSION} does not exist" >&2
+  exit 1
+fi
+if ! release_check "transports/${VERSION}"; then
+  echo "❌ GitHub release transports/${VERSION} does not exist or is unreadable" >&2
+  exit 1
+fi
+if release_is_draft "transports/${VERSION}"; then
+  echo "❌ GitHub release transports/${VERSION} is still a draft; refusing to move latest" >&2
+  exit 1
+else
+  draft_status=$?
+  if [ "$draft_status" -ne 1 ]; then
+    echo "❌ Could not determine draft state for transports/${VERSION}" >&2
+    exit 1
+  fi
 fi
 
 # Validate required environment variables
 : "${R2_ENDPOINT:?R2_ENDPOINT env var is required}"
-: "${R2_BUCKET:?R2_BUCKET env var is required}"
+validate_r2_bucket
 
 # Clean endpoint URL
 R2_ENDPOINT="$(echo "$R2_ENDPOINT" | tr -d '[:space:]')"
@@ -54,11 +81,12 @@ sync_with_retry() {
   return 1
 }
 
-# Check if the version exists in R2
+# Check if the version exists and actually contains artifacts. `aws s3 ls` on an
+# empty prefix returns 0, so the listing content is the only reliable signal.
 echo "🔍 Checking if version $VERSION exists..."
-if ! aws s3 ls "s3://$R2_BUCKET/bifrost/$VERSION/" \
+if ! SOURCE_LISTING=$(aws s3 ls --recursive "s3://$R2_BUCKET/bifrost/$VERSION/" \
      --endpoint-url "$R2_ENDPOINT" \
-     --profile "${R2_AWS_PROFILE:-R2}" >/dev/null 2>&1; then
+     --profile "${R2_AWS_PROFILE:-R2}" 2>&1); then
   echo "❌ Version $VERSION not found in R2 bucket"
   echo "Available versions:"
   aws s3 ls "s3://$R2_BUCKET/bifrost/" \
@@ -66,12 +94,24 @@ if ! aws s3 ls "s3://$R2_BUCKET/bifrost/$VERSION/" \
     --profile "${R2_AWS_PROFILE:-R2}" | grep "PRE v" | awk '{print $2}' | sed 's/\///g' || true
   exit 1
 fi
-
-echo "✅ Version $VERSION found in R2"
-
-# Sync the specific version to latest
-if ! sync_with_retry "s3://$R2_BUCKET/bifrost/$VERSION/" "s3://$R2_BUCKET/bifrost/latest/"; then
+if [ -z "$SOURCE_LISTING" ]; then
+  echo "❌ Version prefix s3://$R2_BUCKET/bifrost/$VERSION/ is empty; refusing to overwrite latest/"
   exit 1
 fi
+require_platform_listing "$SOURCE_LISTING" bifrost-http "${BIFROST_HTTP_PLATFORMS[@]}"
+require_remote_platform_digest "$(printf '%s' "$R2_ENDPOINT" | tr -d '[:space:]')" "$R2_BUCKET" bifrost "${VERSION#v}" bifrost-http "${BIFROST_HTTP_PLATFORMS[@]}"
+SOURCE_MARKER=$(aws s3 cp "s3://$R2_BUCKET/bifrost/$VERSION/version.txt" - \
+  --endpoint-url "$(printf '%s' "$R2_ENDPOINT" | tr -d '[:space:]')" \
+  --profile "${R2_AWS_PROFILE:-R2}" 2>/dev/null || true)
+if [ "$SOURCE_MARKER" != "v${VERSION#v}" ]; then
+  echo "❌ version.txt is '$SOURCE_MARKER', expected 'v${VERSION#v}'" >&2
+  exit 1
+fi
+
+# sync leaves a file alone when its size matches and the copy on latest/ is
+# newer, which is the case for the checksum and signature files of a newer
+# release. Copy every file of the version, so latest/ holds exactly its bytes.
+aws s3 cp "s3://$R2_BUCKET/bifrost/$VERSION/" "s3://$R2_BUCKET/bifrost/latest/" --recursive \
+  --endpoint-url "$R2_ENDPOINT" --profile "${R2_AWS_PROFILE:-R2}" --no-progress
 
 echo "🎉 Successfully reverted latest to version $VERSION"

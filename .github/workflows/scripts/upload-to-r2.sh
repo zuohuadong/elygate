@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+
+source "$(dirname "$0")/semver.sh"
+source "$(dirname "$0")/r2-bucket.sh"
+source "$(dirname "$0")/release-artifacts.sh"
 set -euo pipefail
 
 # Upload builds to R2 with retry logic
@@ -22,12 +26,38 @@ if [[ ! -d "./dist" ]]; then
   exit 1
 fi
 : "${R2_ENDPOINT:?R2_ENDPOINT env var is required}"
-: "${R2_BUCKET:?R2_BUCKET env var is required}"
+validate_r2_bucket
 
-# Strip 'transports/' prefix from version
+# A versioned prefix is only complete when all five platforms are present. The
+# per-architecture build jobs upload in parallel, so they opt into a partial
+# upload; finalize and verify enforce the complete set before publishing.
+if [[ "${ALLOW_PARTIAL_UPLOAD:-false}" == "true" ]]; then
+  BINARY_COUNT=0
+  while IFS= read -r binary; do
+    BINARY_COUNT=$((BINARY_COUNT + 1))
+    if [ ! -s "${binary}.sha256" ]; then
+      echo "❌ Missing checksum for ${binary}; refusing to upload."
+      exit 1
+    fi
+  done < <(find ./dist -type f \( -name 'bifrost-http' -o -name 'bifrost-http.exe' \) -print)
+  if [ "$BINARY_COUNT" -eq 0 ]; then
+    echo "❌ ./dist contains no bifrost-http binaries; refusing to upload."
+    exit 1
+  fi
+  echo "✅ Found $BINARY_COUNT partial bifrost-http binaries with checksums"
+else
+  require_platform_dist ./dist bifrost-http "${BIFROST_HTTP_PLATFORMS[@]}"
+  echo "✅ Found the complete five-platform bifrost-http set"
+fi
+
+# Strip the transports/ prefix and normalise to the v-prefixed R2 directory.
 VERSION_ONLY=${TRANSPORT_VERSION#transports/v}
+if [[ "$TRANSPORT_VERSION" != transports/v* ]] || ! is_semver "$VERSION_ONLY"; then
+  echo "❌ Invalid transport version '$TRANSPORT_VERSION'; expected transports/vX.Y.Z (SemVer, no build metadata)"
+  exit 1
+fi
 CLI_VERSION="v${VERSION_ONLY}"
-R2_ENDPOINT="$(echo "$R2_ENDPOINT" | tr -d '[:space:]')"
+printf '%s' "$CLI_VERSION" > ./dist/version.txt
 
 echo "📤 Uploading binaries for version: $CLI_VERSION"
 

@@ -1,0 +1,22 @@
+# Optional Compose override to enable pgvector-backed semantic caching
+# on PostgreSQL instead of running a separate Redis service.
+#
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.pgvector.yml up -d
+#
+# Note: config.pgvector.example.json shows the matching vector_store +
+# semantic_cache configuration (semantic cache remains disabled by default
+# in config.json).
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./init-pgvector.sql:/docker-entrypoint-initdb.d/01-pgvector.sql:ro
+
+  elygate:
+    environment:
+      PGVECTOR_DSN: postgres://${POSTGRES_USER:?set POSTGRES_USER in .env}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:?set POSTGRES_DB in .env}?sslmode=disable
+    volumes:
+      - elygate-runtime:/app/data
+      - ./config.pgvector.example.json:/app/data/config.json:ro

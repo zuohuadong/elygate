@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/maximhq/bifrost/core/network"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
@@ -98,12 +99,30 @@ type Dispatcher struct {
 }
 
 // NewDispatcher builds a stopped dispatcher; call Start to launch its worker.
+// DispatcherOption customizes a Dispatcher at construction.
+type DispatcherOption func(*dispatcherOptions)
+
+type dispatcherOptions struct {
+	httpClients *network.HTTPClientFactory
+}
+
+// WithHTTPClientFactory sends deliveries through the global proxy when it is enabled
+// for API traffic, keeping each endpoint's SSRF policy (see network.PolicyTransport).
+// Without it, deliveries connect directly.
+func WithHTTPClientFactory(factory *network.HTTPClientFactory) DispatcherOption {
+	return func(o *dispatcherOptions) { o.httpClients = factory }
+}
+
 // The dispatcher's lifetime is bounded by ctx as well as by Stop. runnerID
 // fences queue claims — the node id in a cluster, empty on a single node.
 // historyRetention sets expires_at on delivery history rows and must be
 // positive. Delivery tuning (retries, backoff, timeouts, payload caps,
 // concurrency) is per endpoint.
-func NewDispatcher(ctx context.Context, runnerID string, historyRetention time.Duration, configStore ConfigStore, logStore LogStore, resolver EndpointResolver, logger schemas.Logger) *Dispatcher {
+func NewDispatcher(ctx context.Context, runnerID string, historyRetention time.Duration, configStore ConfigStore, logStore LogStore, resolver EndpointResolver, logger schemas.Logger, opts ...DispatcherOption) *Dispatcher {
+	var options dispatcherOptions
+	for _, opt := range opts {
+		opt(&options)
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	return &Dispatcher{
 		runnerID:         runnerID,
@@ -111,7 +130,7 @@ func NewDispatcher(ctx context.Context, runnerID string, historyRetention time.D
 		configStore:      configStore,
 		logStore:         logStore,
 		resolver:         resolver,
-		client:           newDeliveryClient(),
+		client:           newDeliveryClient(options.httpClients),
 		logger:           logger,
 		signal:           make(chan struct{}, 1),
 		baseCtx:          ctx,
@@ -205,6 +224,12 @@ func (d *Dispatcher) DeliverTest(ctx context.Context, endpoint *tables.TableWebh
 	}
 	tuning := tuningFor(endpoint)
 	body, err := renderPayload(sample, event, false, tuning.maxResponsePayloadBytes, now)
+	if event == tables.WebhookEventBudgetThresholdReached {
+		body, err = renderResourcePayload(tables.TableWebhookJob{
+			Event: event, CreatedAt: now, ResourceID: "test-alert",
+			PayloadJSON: `{"id":"test-alert","scope_type":"project","scope_id":"test-project","window":"daily","threshold":0.8,"usage":8,"limit":10}`,
+		})
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -383,7 +408,11 @@ func (d *Dispatcher) attempt(job tables.TableWebhookJob, endpoint *tables.TableW
 		// endpoint is already gone or disabled. Carry the async job's request id
 		// so the history row still reconciles with its LLM log.
 		var requestID string
-		asyncJob, findErr := d.logStore.FindAsyncJobByID(d.baseCtx, job.AsyncJobID)
+		var asyncJob *logstore.AsyncJob
+		findErr := logstore.ErrNotFound
+		if job.Event != tables.WebhookEventBudgetThresholdReached {
+			asyncJob, findErr = d.logStore.FindAsyncJobByID(d.baseCtx, job.AsyncJobID)
+		}
 		switch {
 		case findErr == nil:
 			requestID = asyncJob.RequestID
@@ -403,8 +432,14 @@ func (d *Dispatcher) attempt(job tables.TableWebhookJob, endpoint *tables.TableW
 	var body []byte
 	var err error
 	var requestID string
-	asyncJob, findErr := d.logStore.FindAsyncJobByID(d.baseCtx, job.AsyncJobID)
+	var asyncJob *logstore.AsyncJob
+	findErr := logstore.ErrNotFound
+	if job.Event != tables.WebhookEventBudgetThresholdReached {
+		asyncJob, findErr = d.logStore.FindAsyncJobByID(d.baseCtx, job.AsyncJobID)
+	}
 	switch {
+	case job.Event == tables.WebhookEventBudgetThresholdReached:
+		body, err = renderResourcePayload(job)
 	case findErr == nil:
 		requestID = asyncJob.RequestID
 		body, err = renderPayload(asyncJob, job.Event, endpoint.IncludeResponse, tuning.maxResponsePayloadBytes, now)
@@ -449,18 +484,20 @@ func (d *Dispatcher) attempt(job tables.TableWebhookJob, endpoint *tables.TableW
 func (d *Dispatcher) finalize(job tables.TableWebhookJob, attemptNo int, requestID string, result attemptResult, outcome logstore.WebhookDeliveryOutcome, now time.Time, touchCounters bool, tuning endpointTuning, leaseUntil time.Time) {
 	expiresAt := now.Add(d.historyRetention)
 	history := &logstore.WebhookDelivery{
-		ID:         uuid.NewString(),
-		WebhookID:  job.ID,
-		EndpointID: job.EndpointID,
-		AsyncJobID: job.AsyncJobID,
-		RequestID:  requestID,
-		Event:      job.Event,
-		AttemptNo:  attemptNo,
-		Outcome:    outcome,
-		StatusCode: result.statusCode,
-		Error:      result.errText,
-		CreatedAt:  now,
-		ExpiresAt:  &expiresAt,
+		ID:          uuid.NewString(),
+		WebhookID:   job.ID,
+		EndpointID:  job.EndpointID,
+		AsyncJobID:  job.AsyncJobID,
+		ResourceID:  job.ResourceID,
+		PayloadJSON: job.PayloadJSON,
+		RequestID:   requestID,
+		Event:       job.Event,
+		AttemptNo:   attemptNo,
+		Outcome:     outcome,
+		StatusCode:  result.statusCode,
+		Error:       result.errText,
+		CreatedAt:   now,
+		ExpiresAt:   &expiresAt,
 	}
 	if err := d.logStore.CreateWebhookDelivery(d.baseCtx, history); err != nil {
 		d.logger.Warn("webhooks: recording delivery history for job %s failed, attempt will rerun after lease expiry: %v", job.ID, err)

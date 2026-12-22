@@ -7,7 +7,7 @@ variable "region" {
 variable "image_tag" {
   description = "Bifrost Docker image tag."
   type        = string
-  default     = "latest"
+  default     = "v2.5.1"
 }
 
 variable "name_prefix" {
@@ -108,4 +108,10 @@ variable "max_capacity" {
   description = "Maximum number of pods when autoscaling is enabled."
   type        = number
   default     = 10
+}
+
+variable "network_policy" {
+  description = "AKS network policy engine (azure or calico). null sends none. Turning it on for a cluster that has none updates it in place. WARNING: changing or removing a policy the cluster already has replaces the cluster, with its nodes and workloads; check the plan before applying."
+  type        = string
+  default     = null
 }

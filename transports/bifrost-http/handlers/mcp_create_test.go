@@ -1,42 +1,30 @@
 package handlers
 
 import (
-	"context"
 	"encoding/json"
 	"testing"
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
-	"github.com/maximhq/bifrost/transports/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
 
-type recordingMCPManager struct {
-	MCPManager
-	addedConfig        *schemas.MCPClientConfig
-	verifyHeadersCalls int
-}
-
-func (m *recordingMCPManager) AddMCPClient(_ context.Context, config *schemas.MCPClientConfig) error {
-	m.addedConfig = config
-	return nil
-}
-
-func (m *recordingMCPManager) VerifyHeadersConnection(_ context.Context, _ *schemas.MCPClientConfig, _ map[string]string) (map[string]schemas.ChatTool, map[string]string, error) {
-	m.verifyHeadersCalls++
-	return nil, nil, nil
-}
-
 func newDisabledMCPTestHandler(t *testing.T) (*MCPHandler, *recordingMCPManager, configstore.ConfigStore) {
 	t.Helper()
 	store := newTestConfigStore(t)
-	manager := &recordingMCPManager{}
 	runtimeConfig := &lib.Config{
 		ConfigStore:  store,
 		ClientConfig: &configstore.ClientConfig{},
+		LiveStore:    liveStoreForTest(t),
 	}
-	return NewMCPHandler(manager, nil, nil, runtimeConfig, nil, nil), manager, store
+	manager := &recordingMCPManager{config: runtimeConfig}
+	return &MCPHandler{
+		manager:           manager,
+		governanceManager: pricingOverrideTestGovernanceManager{},
+		store:             runtimeConfig,
+	}, manager, store
 }
 
 func TestAddMCPClientPreservesDisabledStateWithoutConnecting(t *testing.T) {
@@ -74,10 +62,8 @@ func TestAddMCPClientPreservesDisabledStateWithoutConnecting(t *testing.T) {
 			handler.addMCPClient(ctx)
 
 			require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
-			require.NotNil(t, manager.addedConfig)
-			require.True(t, manager.addedConfig.Disabled)
 			require.Zero(t, manager.verifyHeadersCalls)
-			persisted, err := store.GetMCPClientConfigByID(ctx, clientID)
+			persisted, err := store.GetMCPClientByID(ctx, clientID)
 			require.NoError(t, err)
 			require.True(t, persisted.Disabled)
 			var response map[string]any

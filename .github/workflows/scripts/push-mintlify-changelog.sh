@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
+source "$(dirname "$0")/semver.sh"
 
-VERSION=$1
+VERSION="${1#v}"
+if ! is_semver "$VERSION"; then
+  echo "❌ Invalid version: $1 (strict SemVer 2.0.0 without build metadata)" >&2
+  exit 1
+fi
 
 if [ -z "$VERSION" ]; then
   echo "Usage: $0 <version>"
@@ -128,15 +133,22 @@ if [ -n "${TEST_REPORTS_BASE_URL:-}" ]; then
       CLI_HARNESS_INTRO="The CLI harness ran a single leg (\`${CLI_HARNESS_LABELS}\`) for this release."
       ;;
   esac
+  if [ "${PROVIDER_HARNESS_RAN:-false}" = "true" ]; then
+    PROVIDER_TEXT="Every release is gated on the provider harness and the CLI harness."
+    PROVIDER_ROW="| Provider harness | Every provider × modality through a live gateway | [requests]($REPORTS_BASE/provider-harness/index.html) · [failure breakdown]($REPORTS_BASE/provider-harness/harness-failures.md) |"
+  else
+    PROVIDER_TEXT="The provider harness did not run for this release; only the CLI harness results are reported here."
+    PROVIDER_ROW="| Provider harness | Did not run for this release | - |"
+  fi
   CHANGELOG_BODY+="
 ## Test reports
 
-Every release is gated on the provider harness and the CLI harness.
+$PROVIDER_TEXT
 $CLI_HARNESS_INTRO
 
 | Suite | What it covers | Report |
 | --- | --- | --- |
-| Provider harness | Every provider × modality through a live gateway | [requests]($REPORTS_BASE/provider-harness/index.html) · [failure breakdown]($REPORTS_BASE/provider-harness/harness-failures.md) |
+$PROVIDER_ROW
 $CLI_HARNESS_ROWS
 
 The CLI harness reports include the full conversation for every scenario - each

@@ -2,7 +2,6 @@ package controlplane
 
 import (
 	"context"
-	"encoding/csv"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,29 +10,54 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/fasthttp/router"
 	"github.com/maximhq/bifrost/core/schemas"
-	configtables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/plugins/logging"
-	"github.com/maximhq/bifrost/transports/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
-	"gorm.io/gorm"
 )
 
 type Handler struct {
 	store      *Store
 	logManager logging.LogManager
 	lifecycle  VirtualKeyLifecycle
+	releases   RoutingReleaseActivator
+	shadow     RoutingShadowController
+	usageSync  usageSyncState
+}
+
+const usageReconcileMinInterval = 5 * time.Second
+
+var errUsageSyncRetry = errors.New("usage sync retry")
+
+// usageSyncState coalesces concurrent reads that arrive while the usage ledger
+// is being reconciled. The source scan remains complete for correctness, but a
+// burst of panel requests no longer starts one full scan per request.
+type usageSyncState struct {
+	mu             sync.Mutex
+	run            *usageSyncRun
+	fingerprint    logstore.UsageLogFingerprint
+	hasFingerprint bool
+	initialized    bool
+}
+
+type usageSyncRun struct {
+	done              chan struct{}
+	err               error
+	sourceFingerprint logstore.UsageLogFingerprint
+	hasFingerprint    bool
 }
 
 // VirtualKeyLifecycle keeps control-plane key changes synchronized with the
 // gateway's in-memory governance state. It is optional for isolated store tests.
 type VirtualKeyLifecycle interface {
-	ReloadVirtualKey(context.Context, string) (*configtables.TableVirtualKey, error)
+	ReloadVirtualKey(context.Context, string, ...livestore.RefreshOption) error
 	RemoveVirtualKey(context.Context, string) error
 }
 
@@ -49,15 +73,26 @@ func NewHandler(store *Store, logManager logging.LogManager, lifecycle ...Virtua
 	h := &Handler{store: store, logManager: logManager}
 	if len(lifecycle) > 0 {
 		h.lifecycle = lifecycle[0]
+		if activator, ok := lifecycle[0].(RoutingReleaseActivator); ok {
+			h.releases = activator
+		}
+		if shadow, ok := lifecycle[0].(RoutingShadowController); ok {
+			h.shadow = shadow
+		}
 	}
 	return h
+}
+
+// SetRoutingShadowController overrides the runtime shadow evaluator controller for tests or custom wiring.
+func (h *Handler) SetRoutingShadowController(shadow RoutingShadowController) {
+	h.shadow = shadow
 }
 
 func (h *Handler) syncVirtualKey(ctx context.Context, virtualKeyID string) error {
 	if h.lifecycle == nil {
 		return nil
 	}
-	if _, err := h.lifecycle.ReloadVirtualKey(ctx, virtualKeyID); err != nil {
+	if err := h.lifecycle.ReloadVirtualKey(ctx, virtualKeyID); err != nil {
 		if removeErr := h.lifecycle.RemoveVirtualKey(ctx, virtualKeyID); removeErr != nil {
 			return fmt.Errorf("reload failed: %v; stale key removal failed: %w", err, removeErr)
 		}
@@ -73,8 +108,10 @@ func (h *Handler) RegisterRoutes(r *router.Router, middlewares ...schemas.Bifros
 	}
 	r.GET("/api/control-plane/projects", wrap(h.listProjects))
 	r.POST("/api/control-plane/projects", wrap(h.createProject))
+	r.PUT("/api/control-plane/projects/{project_id}/budgets", wrap(h.setProjectBudgets))
 	r.GET("/api/control-plane/projects/{project_id}/applications", wrap(h.listApplications))
 	r.POST("/api/control-plane/projects/{project_id}/applications", wrap(h.createApplication))
+	r.PUT("/api/control-plane/applications/{application_id}/budgets", wrap(h.setApplicationBudgets))
 	r.GET("/api/control-plane/applications/{application_id}/keys", wrap(h.listApplicationKeys))
 	r.POST("/api/control-plane/applications/{application_id}/keys", wrap(h.createApplicationKey))
 	r.POST("/api/control-plane/applications/{application_id}/keys/{virtual_key_id}/rotate", wrap(h.rotateApplicationKey))
@@ -82,9 +119,21 @@ func (h *Handler) RegisterRoutes(r *router.Router, middlewares ...schemas.Bifros
 	r.POST("/api/control-plane/applications/{application_id}/virtual-key-binding", wrap(h.bindVirtualKey))
 	r.DELETE("/api/control-plane/applications/{application_id}/virtual-key-binding", wrap(h.revokeBinding))
 	r.GET("/api/control-plane/usage", wrap(h.listUsage))
+	r.GET("/api/control-plane/usage/summary", wrap(h.usageSummary))
 	r.GET("/api/control-plane/usage/export", wrap(h.exportUsage))
 	r.GET("/api/control-plane/usage/status", wrap(h.usageStatus))
+	r.GET("/api/control-plane/usage/budgets", wrap(h.usageBudgets))
+	r.GET("/api/control-plane/usage/budgets/history", wrap(h.usageBudgetHistory))
+	r.GET("/api/control-plane/budget-alerts", wrap(h.listBudgetAlerts))
+	r.PUT("/api/control-plane/budget-alerts/{alert_id}/acknowledgement", wrap(h.setBudgetAcknowledgement))
+	r.PUT("/api/control-plane/budget-alerts/{alert_id}/resolution", wrap(h.setBudgetResolution))
+	r.GET("/api/control-plane/notification-receipts", wrap(h.notificationReadStates))
+	r.PUT("/api/control-plane/notification-receipts/{notification_id}", wrap(h.setNotificationReadState))
 	r.GET("/api/control-plane/audit-events", wrap(h.listAudit))
+	h.RegisterRoutingPolicyVersionRoutes(r, middlewares...)
+	h.RegisterRoutingReleaseReadRoutes(r, middlewares...)
+	h.RegisterRoutingReleaseWriteRoutes(r, middlewares...)
+	h.RegisterRoutingShadowRoutes(r, middlewares...)
 }
 
 func (h *Handler) InferenceAccessMiddleware() schemas.BifrostHTTPMiddleware {
@@ -106,15 +155,7 @@ func (h *Handler) InferenceAccessMiddleware() schemas.BifrostHTTPMiddleware {
 }
 
 func (h *Handler) CheckVirtualKeyAccess(ctx context.Context, virtualKeyID string) error {
-	hasBinding, err := h.store.HasBinding(ctx, virtualKeyID)
-	if err != nil || !hasBinding {
-		return err
-	}
-	_, err = h.store.ActiveBindingByVirtualKey(ctx, virtualKeyID)
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return errors.New("application credential binding is revoked or expired")
-	}
-	return err
+	return h.store.CheckVirtualKeyAccess(ctx, virtualKeyID)
 }
 
 func (h *Handler) CheckVirtualKeyValueAccess(ctx context.Context, virtualKeyValue string) error {
@@ -197,13 +238,14 @@ func (h *Handler) createProject(ctx *fasthttp.RequestCtx) {
 	var req struct {
 		OrganizationID string `json:"organization_id"`
 		Name           string `json:"name"`
+		BudgetLimits
 	}
 	if err := decodeJSON(ctx, &req); err != nil {
 		writeError(ctx, 400, err)
 		return
 	}
-	p := &Project{OrganizationID: req.OrganizationID, Name: req.Name}
-	opCtx, cancel := controlPlaneContext()
+	p := &Project{OrganizationID: req.OrganizationID, Name: req.Name, DailyBudget: req.DailyBudget, MonthlyBudget: req.MonthlyBudget}
+	opCtx, cancel := controlPlaneAuditContext(ctx)
 	defer cancel()
 	if err := h.store.CreateProjectWithAudit(opCtx, p, auditActor(ctx)); err != nil {
 		writeError(ctx, 400, err)
@@ -230,13 +272,14 @@ func (h *Handler) createApplication(ctx *fasthttp.RequestCtx) {
 	var req struct {
 		Name        string `json:"name"`
 		Environment string `json:"environment"`
+		BudgetLimits
 	}
 	if err := decodeJSON(ctx, &req); err != nil {
 		writeError(ctx, 400, err)
 		return
 	}
-	app := &Application{ProjectID: routeParam(ctx, "project_id"), Name: req.Name, Environment: req.Environment}
-	opCtx, cancel := controlPlaneContext()
+	app := &Application{ProjectID: routeParam(ctx, "project_id"), Name: req.Name, Environment: req.Environment, DailyBudget: req.DailyBudget, MonthlyBudget: req.MonthlyBudget}
+	opCtx, cancel := controlPlaneAuditContext(ctx)
 	defer cancel()
 	if err := h.store.CreateApplicationWithAudit(opCtx, app, auditActor(ctx)); err != nil {
 		writeError(ctx, 400, err)
@@ -255,7 +298,7 @@ func (h *Handler) createApplicationKey(ctx *fasthttp.RequestCtx) {
 		writeError(ctx, http.StatusBadRequest, err)
 		return
 	}
-	opCtx, cancel := controlPlaneContext()
+	opCtx, cancel := controlPlaneAuditContext(ctx)
 	defer cancel()
 	key, err := h.store.CreateApplicationKey(opCtx, routeParam(ctx, "application_id"), req.Name, req.Description, req.ExpiresAt, auditActor(ctx))
 	if err != nil {
@@ -282,7 +325,7 @@ func (h *Handler) listApplicationKeys(ctx *fasthttp.RequestCtx) {
 
 func (h *Handler) rotateApplicationKey(ctx *fasthttp.RequestCtx) {
 	applicationID := routeParam(ctx, "application_id")
-	opCtx, cancel := controlPlaneContext()
+	opCtx, cancel := controlPlaneAuditContext(ctx)
 	defer cancel()
 	key, err := h.store.RotateApplicationKey(opCtx, applicationID, routeParam(ctx, "virtual_key_id"), auditActor(ctx))
 	if err != nil {
@@ -299,7 +342,7 @@ func (h *Handler) rotateApplicationKey(ctx *fasthttp.RequestCtx) {
 func (h *Handler) revokeApplicationKey(ctx *fasthttp.RequestCtx) {
 	applicationID := routeParam(ctx, "application_id")
 	virtualKeyID := routeParam(ctx, "virtual_key_id")
-	opCtx, cancel := controlPlaneContext()
+	opCtx, cancel := controlPlaneAuditContext(ctx)
 	defer cancel()
 	if err := h.store.RevokeApplicationKey(opCtx, applicationID, virtualKeyID, auditActor(ctx)); err != nil {
 		writeError(ctx, http.StatusNotFound, err)
@@ -324,7 +367,7 @@ func (h *Handler) bindVirtualKey(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	appID := routeParam(ctx, "application_id")
-	opCtx, cancel := controlPlaneContext()
+	opCtx, cancel := controlPlaneAuditContext(ctx)
 	defer cancel()
 	binding, err := h.store.BindVirtualKeyWithAudit(opCtx, appID, req.VirtualKeyID, req.ExpiresAt, auditActor(ctx))
 	if err != nil {
@@ -335,7 +378,7 @@ func (h *Handler) bindVirtualKey(ctx *fasthttp.RequestCtx) {
 }
 func (h *Handler) revokeBinding(ctx *fasthttp.RequestCtx) {
 	appID := routeParam(ctx, "application_id")
-	opCtx, cancel := controlPlaneContext()
+	opCtx, cancel := controlPlaneAuditContext(ctx)
 	defer cancel()
 	if err := h.store.RevokeBindingWithAudit(opCtx, appID, auditActor(ctx)); err != nil {
 		writeError(ctx, 404, err)
@@ -356,44 +399,156 @@ func parseTimeParam(ctx *fasthttp.RequestCtx, key string) (*time.Time, error) {
 	value = value.UTC()
 	return &value, nil
 }
-func (h *Handler) syncUsage(ctx context.Context, requestedStart, end *time.Time) error {
+func (h *Handler) syncUsage(ctx context.Context, requestedStart, end *time.Time, force ...bool) error {
+	for {
+		err := h.syncUsageOnce(ctx, requestedStart, end, force...)
+		if err != errUsageSyncRetry {
+			return err
+		}
+	}
+}
+
+// waitForUsageSync hands a waiting caller back to the decision path after the
+// current owner finishes. Re-evaluating the fingerprint/checkpoint there keeps
+// the expensive source scan out of the in-flight window and lets a healthy
+// waiter take over when the owner was cancelled or timed out.
+func (h *Handler) waitForUsageSync(ctx context.Context, run *usageSyncRun) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-run.done:
+	}
+	// Prefer the waiter's own cancellation over an owner error when both become
+	// ready together; callers should never receive a success/retry after their
+	// request context has expired.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if run.err != nil {
+		if errors.Is(run.err, context.Canceled) || errors.Is(run.err, context.DeadlineExceeded) {
+			return errUsageSyncRetry
+		}
+		return run.err
+	}
+	return errUsageSyncRetry
+}
+
+func (h *Handler) syncUsageOnce(ctx context.Context, requestedStart, end *time.Time, force ...bool) error {
 	if h.logManager == nil {
 		return nil
 	}
-	checkpoint, err := h.store.Checkpoint(ctx)
-	if err != nil {
-		return err
+	// Direct callers retain the historical fresh-sync behavior. HTTP read paths
+	// opt into the reuse window explicitly with force=false.
+	forceSync := len(force) == 0 || force[0]
+	reader, ok := h.logManager.(logstore.UsageLogReader)
+	if !ok {
+		return errors.New("log manager does not support consistent usage reconciliation")
 	}
-	// Freeze the incremental scan boundary so new logs arriving during paging
-	// cannot shift later pages and create an unbounded sync window.
-	if end == nil {
-		value := time.Now().UTC()
-		end = &value
+	fingerprintReader, hasFingerprint := h.logManager.(logstore.UsageLogFingerprintReader)
+	// Check for an existing owner before reading the source fingerprint. The
+	// fingerprint implementation may itself scan the full log store, so doing
+	// it for every waiter defeats reconciliation coalescing.
+	h.usageSync.mu.Lock()
+	inFlight := h.usageSync.run
+	h.usageSync.mu.Unlock()
+	if inFlight != nil {
+		return h.waitForUsageSync(ctx, inFlight)
 	}
-	var start *time.Time
-	if !checkpoint.Watermark.IsZero() {
-		value := checkpoint.Watermark
-		start = &value
-	}
-	// Explicit time-bounded queries are backfills and must never move the
-	// global projector watermark; only the default incremental sync advances it.
-	advanceCheckpoint := requestedStart == nil
-	if requestedStart != nil && (start == nil || requestedStart.Before(*start)) {
-		value := requestedStart.UTC()
-		start = &value
-	}
-	for offset := 0; ; offset += 500 {
-		result, searchErr := h.logManager.Search(ctx, &logstore.SearchFilters{StartTime: start, EndTime: end}, &logstore.PaginationOptions{Limit: 500, Offset: offset, SortBy: "timestamp", Order: "asc"})
-		if searchErr != nil {
-			return searchErr
-		}
-		if _, projectErr := h.store.projectLogs(ctx, result.Logs, advanceCheckpoint); projectErr != nil {
-			return projectErr
-		}
-		if len(result.Logs) < 500 {
-			return nil
+
+	var sourceFingerprint logstore.UsageLogFingerprint
+	if hasFingerprint {
+		var fingerprintErr error
+		sourceFingerprint, fingerprintErr = fingerprintReader.UsageLogFingerprint(ctx)
+		if fingerprintErr != nil {
+			// Only an explicitly unsupported optional capability may use the
+			// checkpoint fallback. A real source-store error must not be treated
+			// as a fresh ledger and silently skip reconciliation.
+			if !errors.Is(fingerprintErr, logstore.ErrUsageLogFingerprintUnsupported) {
+				return fingerprintErr
+			}
+			hasFingerprint = false
 		}
 	}
+
+	h.usageSync.mu.Lock()
+	if h.usageSync.run != nil {
+		run := h.usageSync.run
+		h.usageSync.mu.Unlock()
+		return h.waitForUsageSync(ctx, run)
+	}
+	// A fingerprint is stronger than the time-based reuse window: it catches
+	// late completion and repricing even when the previous reconciliation was
+	// only a few milliseconds ago. Managers without the optional fingerprint
+	// reader retain the checkpoint TTL fallback.
+	if !forceSync {
+		if hasFingerprint {
+			// Aggregate-only fingerprints are retained for compatibility with
+			// custom readers, but they are not strong enough to skip a source
+			// scan: swapping per-row fields can preserve every aggregate.
+			if h.usageSync.hasFingerprint && sourceFingerprint.Digest != "" &&
+				h.usageSync.fingerprint.Digest != "" &&
+				h.usageSync.fingerprint.Equal(sourceFingerprint) {
+				h.usageSync.mu.Unlock()
+				return nil
+			}
+		} else {
+			checkpoint, err := h.store.Checkpoint(ctx)
+			if err != nil {
+				h.usageSync.mu.Unlock()
+				return err
+			}
+			// GORM populates UpdatedAt on the initial FirstOrCreate row. A
+			// checkpoint with no watermark/log ID has not actually projected a
+			// source snapshot yet and must not be treated as fresh.
+			checkpointIsRecent := !checkpoint.UpdatedAt.IsZero() && time.Since(checkpoint.UpdatedAt) >= 0 && time.Since(checkpoint.UpdatedAt) < usageReconcileMinInterval
+			if (h.usageSync.initialized || usageCheckpointHasProjection(checkpoint)) && checkpointIsRecent {
+				h.usageSync.mu.Unlock()
+				return nil
+			}
+		}
+	}
+	run := &usageSyncRun{done: make(chan struct{}), sourceFingerprint: sourceFingerprint, hasFingerprint: hasFingerprint}
+	h.usageSync.run = run
+	h.usageSync.mu.Unlock()
+
+	// Time filters apply to the resulting ledger, never to change discovery.
+	// A changed or uncached fingerprint must bypass the store's TTL check; the
+	// fingerprint itself is the proof that a fresh projection is needed.
+	reconcileForce := forceSync || (!forceSync && hasFingerprint)
+	err := h.store.ReconcileUsage(ctx, reader, reconcileForce)
+	if err == nil && hasFingerprint {
+		// Re-read after the scan. If a write landed while the source cursor was
+		// open, retain the pre-scan fingerprint so the next request must refresh
+		// instead of incorrectly treating the just-written state as projected.
+		latest, fingerprintErr := fingerprintReader.UsageLogFingerprint(ctx)
+		if fingerprintErr != nil {
+			if errors.Is(fingerprintErr, logstore.ErrUsageLogFingerprintUnsupported) {
+				hasFingerprint = false
+			} else {
+				err = fingerprintErr
+			}
+		} else {
+			h.usageSync.mu.Lock()
+			if latest.Equal(sourceFingerprint) {
+				h.usageSync.fingerprint = latest
+			} else {
+				h.usageSync.fingerprint = sourceFingerprint
+			}
+			h.usageSync.hasFingerprint = true
+			h.usageSync.mu.Unlock()
+		}
+	}
+	h.usageSync.mu.Lock()
+	run.err = err
+	if err == nil && !hasFingerprint {
+		h.usageSync.initialized = true
+	}
+	close(run.done)
+	if h.usageSync.run == run {
+		h.usageSync.run = nil
+	}
+	h.usageSync.mu.Unlock()
+	return err
 }
 func (h *Handler) usageQuery(ctx *fasthttp.RequestCtx) (UsageQuery, error) {
 	start, err := parseTimeParam(ctx, "start_time")
@@ -404,6 +559,9 @@ func (h *Handler) usageQuery(ctx *fasthttp.RequestCtx) (UsageQuery, error) {
 	if err != nil {
 		return UsageQuery{}, err
 	}
+	if start != nil && end != nil && !start.Before(*end) {
+		return UsageQuery{}, errors.New("start_time must be before end_time")
+	}
 	limit, _ := strconv.Atoi(string(ctx.QueryArgs().Peek("limit")))
 	offset, _ := strconv.Atoi(string(ctx.QueryArgs().Peek("offset")))
 	if limit <= 0 || limit > 1000 {
@@ -412,7 +570,59 @@ func (h *Handler) usageQuery(ctx *fasthttp.RequestCtx) (UsageQuery, error) {
 	if offset < 0 {
 		offset = 0
 	}
-	return UsageQuery{ProjectID: string(ctx.QueryArgs().Peek("project_id")), ApplicationID: string(ctx.QueryArgs().Peek("application_id")), StartTime: start, EndTime: end, Limit: limit, Offset: offset}, nil
+	isSubagent, err := parseOptionalBoolQuery(ctx, "is_subagent")
+	if err != nil {
+		return UsageQuery{}, err
+	}
+	isFork, err := parseOptionalBoolQuery(ctx, "is_fork")
+	if err != nil {
+		return UsageQuery{}, err
+	}
+	return UsageQuery{
+		ProjectID:       strings.TrimSpace(string(ctx.QueryArgs().Peek("project_id"))),
+		ApplicationID:   strings.TrimSpace(string(ctx.QueryArgs().Peek("application_id"))),
+		UserID:          string(ctx.QueryArgs().Peek("user_id")),
+		Provider:        string(ctx.QueryArgs().Peek("provider")),
+		Model:           string(ctx.QueryArgs().Peek("model")),
+		SessionID:       strings.TrimSpace(string(ctx.QueryArgs().Peek("session_id"))),
+		ParentSessionID: strings.TrimSpace(string(ctx.QueryArgs().Peek("parent_session_id"))),
+		AgentName:       strings.TrimSpace(string(ctx.QueryArgs().Peek("agent_name"))),
+		TreeSessionID:   strings.TrimSpace(string(ctx.QueryArgs().Peek("tree_session_id"))),
+		IsSubagent:      isSubagent,
+		IsFork:          isFork,
+		StartTime:       start,
+		EndTime:         end,
+		Limit:           limit,
+		Offset:          offset,
+	}, nil
+}
+
+func parseOptionalBoolQuery(ctx *fasthttp.RequestCtx, key string) (*bool, error) {
+	raw := strings.TrimSpace(string(ctx.QueryArgs().Peek(key)))
+	if raw == "" {
+		return nil, nil
+	}
+	value, err := strconv.ParseBool(raw)
+	if err != nil {
+		return nil, fmt.Errorf("%s must be a boolean", key)
+	}
+	return &value, nil
+}
+
+func csvOptionalString(value *string) string {
+	if value == nil {
+		return ""
+	}
+	return csvText(*value)
+}
+
+func csvText(value string) string {
+	// CSV quoting alone does not prevent spreadsheet formula execution.
+	leading := strings.TrimLeft(value, "\ufeff \t\r\n")
+	if leading != "" && strings.ContainsRune("=+-@", rune(leading[0])) {
+		return "'" + value
+	}
+	return value
 }
 func (h *Handler) listUsage(ctx *fasthttp.RequestCtx) {
 	opCtx, cancel := controlPlaneContext()
@@ -422,7 +632,7 @@ func (h *Handler) listUsage(ctx *fasthttp.RequestCtx) {
 		writeError(ctx, 400, err)
 		return
 	}
-	if err := h.syncUsage(opCtx, q.StartTime, q.EndTime); err != nil {
+	if err := h.syncUsage(opCtx, q.StartTime, q.EndTime, false); err != nil {
 		writeError(ctx, 500, err)
 		return
 	}
@@ -433,7 +643,8 @@ func (h *Handler) listUsage(ctx *fasthttp.RequestCtx) {
 	}
 	writeJSON(ctx, 200, map[string]any{"data": rows, "pagination": map[string]any{"limit": q.Limit, "offset": q.Offset, "total": total}})
 }
-func (h *Handler) exportUsage(ctx *fasthttp.RequestCtx) {
+
+func (h *Handler) usageSummary(ctx *fasthttp.RequestCtx) {
 	opCtx, cancel := controlPlaneContext()
 	defer cancel()
 	q, err := h.usageQuery(ctx)
@@ -441,29 +652,18 @@ func (h *Handler) exportUsage(ctx *fasthttp.RequestCtx) {
 		writeError(ctx, 400, err)
 		return
 	}
-	q.Limit = 100000
-	q.Export = true
-	if err := h.syncUsage(opCtx, q.StartTime, q.EndTime); err != nil {
+	if err := h.syncUsage(opCtx, q.StartTime, q.EndTime, false); err != nil {
 		writeError(ctx, 500, err)
 		return
 	}
-	rows, _, err := h.store.ListUsage(opCtx, q)
+	summary, err := h.store.SummarizeUsage(opCtx, q)
 	if err != nil {
 		writeError(ctx, 500, err)
 		return
 	}
-	var b strings.Builder
-	w := csv.NewWriter(&b)
-	_ = w.Write([]string{"occurred_at", "project_id", "application_id", "virtual_key_id", "provider", "model", "status", "prompt_tokens", "output_tokens", "total_tokens", "cost"})
-	for _, row := range rows {
-		_ = w.Write([]string{row.OccurredAt.Format(time.RFC3339), row.ProjectID, row.ApplicationID, row.VirtualKeyID, row.Provider, row.Model, row.Status, strconv.Itoa(row.PromptTokens), strconv.Itoa(row.OutputTokens), strconv.Itoa(row.TotalTokens), strconv.FormatFloat(row.Cost, 'f', 8, 64)})
-	}
-	w.Flush()
-	ctx.SetStatusCode(200)
-	ctx.Response.Header.SetContentType("text/csv; charset=utf-8")
-	ctx.Response.Header.Set("Content-Disposition", `attachment; filename="elygate-usage.csv"`)
-	ctx.SetBodyString(b.String())
+	writeJSON(ctx, 200, summary)
 }
+
 func (h *Handler) usageStatus(ctx *fasthttp.RequestCtx) {
 	opCtx, cancel := controlPlaneContext()
 	defer cancel()
@@ -472,11 +672,11 @@ func (h *Handler) usageStatus(ctx *fasthttp.RequestCtx) {
 		writeError(ctx, 500, err)
 		return
 	}
-	lag := time.Since(checkpoint.Watermark)
-	if checkpoint.Watermark.IsZero() {
+	lag := time.Since(checkpoint.UpdatedAt)
+	if checkpoint.UpdatedAt.IsZero() || lag < 0 {
 		lag = 0
 	}
-	writeJSON(ctx, 200, map[string]any{"watermark": checkpoint.Watermark, "last_log_id": checkpoint.LastLogID, "lag_seconds": int64(lag.Seconds())})
+	writeJSON(ctx, 200, map[string]any{"watermark": checkpoint.Watermark, "last_log_id": checkpoint.LastLogID, "last_reconciled_at": checkpoint.UpdatedAt, "lag_seconds": int64(lag.Seconds())})
 }
 
 func (h *Handler) listAudit(ctx *fasthttp.RequestCtx) {

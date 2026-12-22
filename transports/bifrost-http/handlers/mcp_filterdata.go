@@ -6,6 +6,7 @@ import (
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/valyala/fasthttp"
 )
 
@@ -58,7 +59,7 @@ func buildMCPClientFilterData(stored *configstore.MCPClientFilterData, runtimeCl
 }
 
 func (h *MCPHandler) getMCPClientFilterData(ctx *fasthttp.RequestCtx) {
-	if h.store == nil || h.store.ConfigStore == nil || h.client == nil {
+	if h.store.ConfigStore == nil {
 		SendError(ctx, fasthttp.StatusInternalServerError, "MCP client filters are unavailable")
 		return
 	}
@@ -69,9 +70,14 @@ func (h *MCPHandler) getMCPClientFilterData(ctx *fasthttp.RequestCtx) {
 	} else {
 		// Third-party ConfigStore implementations are not forced to add a downstream
 		// method. Keep them source-compatible with a functional, less efficient fallback.
-		var config *schemas.MCPConfig
-		config, err = h.store.ConfigStore.GetMCPConfig(ctx)
-		stored = mcpClientFilterDataFromConfig(config)
+		var rows []tables.TableMCPClient
+		rows, err = h.store.ConfigStore.GetMCPClients(ctx)
+		clients := make([]*schemas.MCPClientConfig, 0, len(rows))
+		for i := range rows {
+			cfg := configstore.MCPClientConfigFromTable(&rows[i])
+			clients = append(clients, &cfg)
+		}
+		stored = mcpClientFilterDataFromConfigs(clients)
 	}
 	if err != nil {
 		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to retrieve MCP client filters")
@@ -85,15 +91,15 @@ func (h *MCPHandler) getMCPClientFilterData(ctx *fasthttp.RequestCtx) {
 	SendJSON(ctx, buildMCPClientFilterData(stored, runtimeClients))
 }
 
-func mcpClientFilterDataFromConfig(config *schemas.MCPConfig) *configstore.MCPClientFilterData {
+func mcpClientFilterDataFromConfigs(clients []*schemas.MCPClientConfig) *configstore.MCPClientFilterData {
 	result := &configstore.MCPClientFilterData{}
-	if config == nil {
+	if len(clients) == 0 {
 		return result
 	}
 	clientIDs := make(map[string]struct{})
 	connectionTypes := make(map[string]struct{})
 	authTypes := make(map[string]struct{})
-	for _, client := range config.ClientConfigs {
+	for _, client := range clients {
 		if client == nil {
 			continue
 		}

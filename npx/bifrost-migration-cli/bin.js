@@ -63,7 +63,7 @@ function validateMigrationCliVersion(version) {
     }
 
     // Check if version matches v{x.x.x} format
-    const versionRegex = /^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+    const versionRegex = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?$/;
     if (versionRegex.test(version)) {
         return version;
     }
@@ -176,17 +176,15 @@ async function verifyChecksum(binaryPath, checksumUrl) {
     const res = await fetch(checksumUrl, { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
     if (!res.ok) {
         unlinkSync(binaryPath);
-        console.error(`❌ Checksum file not available (${res.status}). Refusing to run an unverified binary.`);
-        process.exit(1);
+        throw new Error(`Checksum file not available (${res.status}). Refusing to run an unverified binary.`);
     }
 
     const checksumContent = (await res.text()).trim();
     // Format: "<hash>  <filename>" (shasum output)
-    const expectedHash = checksumContent.split(/\s+/)[0];
-    if (!expectedHash) {
+    const expectedHash = checksumContent.split(/\s+/)[0].toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(expectedHash)) {
         unlinkSync(binaryPath);
-        console.error("❌ Could not parse checksum file. Refusing to run an unverified binary.");
-        process.exit(1);
+        throw new Error("Could not parse checksum file. Refusing to run an unverified binary.");
     }
 
     const fileBuffer = readFileSync(binaryPath);
@@ -194,11 +192,7 @@ async function verifyChecksum(binaryPath, checksumUrl) {
 
     if (actualHash !== expectedHash) {
         unlinkSync(binaryPath);
-        console.error(`❌ Checksum verification failed!`);
-        console.error(`   Expected: ${expectedHash}`);
-        console.error(`   Got:      ${actualHash}`);
-        console.error(`   The downloaded binary has been deleted for safety.`);
-        process.exit(1);
+        throw new Error(`Checksum verification failed: expected ${expectedHash}, got ${actualHash}; the binary was deleted for safety.`);
     }
 
     console.log("✅ Checksum verified");
@@ -261,6 +255,13 @@ async function main() {
     mkdirSync(installDir, { recursive: true });
     const binaryPath = join(installDir, binaryName);
 
+    if (isPinned && existsSync(binaryPath)) {
+        try {
+            await verifyChecksum(binaryPath, `${downloadUrl}.sha256`);
+        } catch {
+            try { unlinkSync(binaryPath); } catch { }
+        }
+    }
     if (!isPinned || !existsSync(binaryPath)) {
         const tempBinaryPath = `${binaryPath}.download-${process.pid}-${Date.now()}`;
         try {

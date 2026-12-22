@@ -20,14 +20,33 @@ const KEY_ADVANCED_FIELDS = [
 	'vertex_key_config',
 	'bedrock_key_config',
 	'bedrock_mantle_key_config',
+	'sagemaker_key_config',
 	'vllm_key_config',
 	'replicate_key_config',
 	'ollama_key_config',
 	'sgl_key_config',
+	'databricks_key_config',
+	'coreweave_forge_key_config',
+	'cloudflare_key_config',
+	'github_copilot_key_config',
+	'oauth_key_config',
 	'use_for_batch_api',
 	'use_anthropic_endpoints',
+	'use_openai_endpoints',
 	'description',
 ] as const;
+
+const PROVIDERS_WITH_OPTIONAL_KEY_VALUE = new Set([
+	'azure',
+	'bedrock',
+	'bedrock_mantle',
+	'databricks',
+	'ollama',
+	'sagemaker',
+	'sgl',
+	'vertex',
+	'vllm',
+]);
 
 const VIRTUAL_KEY_PROVIDER_FIELDS = new Set(['allow_all_keys', 'key_ids', 'keys']);
 
@@ -38,6 +57,15 @@ function isRecord(value: unknown): value is JsonRecord {
 export function unsupportedProviderConfigFields(section: ProviderConfigSection, value: JsonRecord): string[] {
 	const allowed = PROVIDER_CONFIG_FIELDS[section];
 	return Object.keys(value).filter((field) => !allowed.has(field)).sort();
+}
+
+export function networkConfigForForm(networkConfig: unknown): { network: JsonRecord; maxRetries: string } {
+	const network: JsonRecord = isRecord(networkConfig) ? { ...networkConfig } : {};
+	const maxRetries = typeof network.max_retries === 'number' && network.max_retries > 0 ? String(network.max_retries) : '';
+	delete network.max_retries;
+	// extra_headers_secret_vars is response-only metadata from the backend and rejected on PUT/POST.
+	delete network.extra_headers_secret_vars;
+	return { network, maxRetries };
 }
 
 export function hasOpenAIBaseURLVersionConflict(network: JsonRecord, custom: JsonRecord): boolean {
@@ -54,6 +82,21 @@ export function hasOpenAIBaseURLVersionConflict(network: JsonRecord, custom: Jso
 export function providerKeyModelsForPayload(modelsInput: string): string[] {
 	const models = modelsInput.split(',').map((item) => item.trim()).filter(Boolean);
 	return models.length ? models : ['*'];
+}
+
+export function providerKeyValueCanBeEmpty(provider: JsonRecord, key: JsonRecord): boolean {
+	const custom = provider.custom_provider_config;
+	const baseProvider = isRecord(custom) && typeof custom.base_provider_type === 'string' && custom.base_provider_type !== ''
+		? custom.base_provider_type : provider.name;
+	return (typeof baseProvider === 'string' && PROVIDERS_WITH_OPTIONAL_KEY_VALUE.has(baseProvider))
+		|| isRecord(key.oauth_key_config);
+}
+
+export function providerKeyValueForPayload(inputValue: string, advanced: JsonRecord, existingKey: JsonRecord | null): unknown {
+	if (inputValue.trim()) return { value: inputValue.trim() };
+	// Explicit JSON, including an empty value, must win when changing authentication methods.
+	if (advanced.value !== undefined) return advanced.value;
+	return existingKey?.value;
 }
 
 export type ProviderKeyModelAccess = 'all' | 'none' | 'limited';
@@ -168,4 +211,30 @@ export function keyAdvancedForForm(key: JsonRecord): JsonRecord {
 		if (key[field] !== undefined) advanced[field] = key[field];
 	}
 	return advanced;
+}
+
+const VIRTUAL_KEY_OWNER_FIELDS = ['team_id', 'customer_id', 'business_unit_id'] as const;
+export interface VirtualKeyOwnerDraft {
+	type: typeof VIRTUAL_KEY_OWNER_FIELDS[number] | '';
+	id: string;
+}
+
+export function virtualKeyOwnerForForm(record: JsonRecord): VirtualKeyOwnerDraft {
+	const owners = VIRTUAL_KEY_OWNER_FIELDS.filter((field) => {
+		if (record[field] == null) return false;
+		if (typeof record[field] !== 'string') throw new Error(`Invalid ${field}`);
+		return (record[field] as string).trim() !== '';
+	});
+	if (owners.length > 1) throw new Error('Virtual key must have at most one owner');
+	const type = owners[0] ?? '';
+	return { type, id: type ? String(record[type]).trim() : '' };
+}
+
+export function virtualKeyOwnerForPayload(owner: VirtualKeyOwnerDraft, original: JsonRecord | null): JsonRecord {
+	const id = owner.id.trim();
+	if (owner.type && !id) throw new Error('Owner ID is required');
+	const previous = original ? virtualKeyOwnerForForm(original) : { type: '', id: '' };
+	if (owner.type === previous.type && (owner.type === '' || id === previous.id)) return {};
+	if (owner.type) return { [owner.type]: id };
+	return { team_id: null, customer_id: null, business_unit_id: null };
 }

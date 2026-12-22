@@ -2,6 +2,7 @@ package controlplane
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -17,9 +18,15 @@ import (
 func testControlPlaneStore(t *testing.T) (*Store, configstore.ConfigStore) {
 	t.Helper()
 	ctx := context.Background()
-	cs, err := configstore.NewConfigStore(ctx, &configstore.Config{Enabled: true, Type: configstore.ConfigStoreTypeSQLite, Config: &configstore.SQLiteConfig{Path: filepath.Join(t.TempDir(), "control-plane.db")}}, bifrost.NewDefaultLogger(schemas.LogLevelError))
+	config := &configstore.Config{Enabled: true, Type: configstore.ConfigStoreTypeSQLite, Config: &configstore.SQLiteConfig{Path: filepath.Join(t.TempDir(), "control-plane.db")}}
+	if socket := os.Getenv("ELYGATE_TEST_POSTGRES_SOCKET"); socket != "" {
+		config = testPostgresControlPlaneConfig(t, socket)
+	}
+	cs, err := configstore.NewConfigStore(ctx, config, bifrost.NewDefaultLogger(schemas.LogLevelError))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, cs.Close(ctx)) })
+	require.Equal(t, string(config.Type), cs.DB().Dialector.Name())
+	t.Logf("control-plane test backend: %s", config.Type)
 	store, err := NewStore(ctx, cs)
 	require.NoError(t, err)
 	return store, cs
@@ -51,6 +58,143 @@ func TestControlPlaneProjectApplicationBindingAndLedgerAreIdempotent(t *testing.
 	require.Len(t, rows, 1)
 	require.Equal(t, app.ID, rows[0].ApplicationID)
 	require.InDelta(t, cost, rows[0].Cost, 0.000001)
+}
+
+func TestProjectLogsCopiesSessionTreeAndListUsageFilters(t *testing.T) {
+	store, cs := testControlPlaneStore(t)
+	active := true
+	require.NoError(t, cs.CreateVirtualKey(context.Background(), &configtables.TableVirtualKey{ID: "vk-tree", Name: "vk-tree", Value: *schemas.NewSecretVar("sk-tree"), IsActive: &active, CreatedAt: time.Now(), UpdatedAt: time.Now()}))
+	project := &Project{Name: "Session tree"}
+	require.NoError(t, store.CreateProject(context.Background(), project))
+	app := &Application{ProjectID: project.ID, Name: "Agents"}
+	require.NoError(t, store.CreateApplication(context.Background(), app))
+	_, err := store.BindVirtualKey(context.Background(), app.ID, "vk-tree", nil)
+	require.NoError(t, err)
+
+	sessionID, parentID, agent := "child-1", "parent-1", "reviewer"
+	cost := 0.12
+	logs := []logstore.Log{{
+		ID: "log-tree-1", Timestamp: time.Now().UTC().Add(time.Second), Provider: "openai", Model: "gpt-4o-mini",
+		Status: "success", VirtualKeyID: ptr("vk-tree"), SessionID: &sessionID, ParentSessionID: &parentID,
+		AgentName: &agent, IsSubagent: true, PromptTokens: 4, CompletionTokens: 6, TotalTokens: 10, Cost: &cost,
+	}}
+	count, err := store.ProjectLogs(context.Background(), logs)
+	require.NoError(t, err)
+	require.Equal(t, 1, count)
+
+	rows, total, err := store.ListUsage(context.Background(), UsageQuery{SessionID: "child-1", IsSubagent: ptr(true)})
+	require.NoError(t, err)
+	require.EqualValues(t, 1, total)
+	require.Len(t, rows, 1)
+	require.Equal(t, "child-1", optionalStringValue(rows[0].SessionID))
+	require.Equal(t, "parent-1", optionalStringValue(rows[0].ParentSessionID))
+	require.Equal(t, "reviewer", optionalStringValue(rows[0].AgentName))
+	require.True(t, rows[0].IsSubagent)
+
+	_, total, err = store.ListUsage(context.Background(), UsageQuery{TreeSessionID: "parent-1"})
+	require.NoError(t, err)
+	require.EqualValues(t, 1, total)
+	_, total, err = store.ListUsage(context.Background(), UsageQuery{AgentName: "reviewer", IsFork: ptr(true)})
+	require.NoError(t, err)
+	require.Zero(t, total)
+}
+
+func TestSummarizeUsageHonorsFilters(t *testing.T) {
+	store, _ := testControlPlaneStore(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	require.NoError(t, store.db(ctx).Create(&UsageLedgerEntry{
+		ID: "summary-success", SourceLogID: "summary-success", OccurredAt: now,
+		ProjectID: "project-summary", ApplicationID: "app-summary", Provider: "openai", Model: "gpt-4o-mini",
+		Status: "success", PromptTokens: 10, OutputTokens: 5, TotalTokens: 15, Cost: 0.42,
+	}).Error)
+	require.NoError(t, store.db(ctx).Create(&UsageLedgerEntry{
+		ID: "summary-failed", SourceLogID: "summary-failed", OccurredAt: now.Add(time.Second),
+		ProjectID: "project-summary", ApplicationID: "other-app", Provider: "openai", Model: "gpt-4o-mini",
+		Status: "error", PromptTokens: 20, OutputTokens: 2, TotalTokens: 22, Cost: 0.18,
+	}).Error)
+
+	summary, err := store.SummarizeUsage(ctx, UsageQuery{ApplicationID: "app-summary"})
+	require.NoError(t, err)
+	require.EqualValues(t, 1, summary.Requests)
+	require.EqualValues(t, 1, summary.SuccessfulRequests)
+	require.Zero(t, summary.FailedRequests)
+	require.EqualValues(t, 10, summary.PromptTokens)
+	require.EqualValues(t, 5, summary.OutputTokens)
+	require.EqualValues(t, 15, summary.TotalTokens)
+	require.InDelta(t, 0.42, summary.Cost, 0.000001)
+}
+
+func TestSummarizeUsageMatchesLedgerAcrossFilters(t *testing.T) {
+	store, _ := testControlPlaneStore(t)
+	ctx := context.Background()
+	start := time.Date(2026, 9, 13, 0, 0, 0, 0, time.UTC)
+	end := start.Add(2 * time.Second)
+	require.NoError(t, store.db(ctx).Create(&[]UsageLedgerEntry{
+		{ID: "summary-root", SourceLogID: "summary-root", OccurredAt: start, ProjectID: "project-1", ApplicationID: "app-1", UserID: ptr("alice"), Provider: "openai", Model: "mini", SessionID: ptr("root"), AgentName: ptr("main"), Status: "success", TotalTokens: 10, Cost: 1},
+		{ID: "summary-child", SourceLogID: "summary-child", OccurredAt: start.Add(time.Second), ProjectID: "project-1", ApplicationID: "app-1", UserID: ptr("alice"), Provider: "other", Model: "mini", SessionID: ptr("child"), ParentSessionID: ptr("root"), AgentName: ptr("reviewer"), IsSubagent: true, IsFork: true, Status: "error", TotalTokens: 20, Cost: 2},
+		{ID: "summary-other-app", SourceLogID: "summary-other-app", OccurredAt: end, ProjectID: "project-1", ApplicationID: "app-2", IsSubagent: true, Status: "cancelled", TotalTokens: 30, Cost: 3},
+		{ID: "summary-other-project", SourceLogID: "summary-other-project", OccurredAt: end.Add(time.Second), ProjectID: "project-2", ApplicationID: "app-3", Status: "success", TotalTokens: 40, Cost: 4},
+		{ID: "summary-late", SourceLogID: "summary-late", OccurredAt: end.Add(time.Hour), ProjectID: "project-1", ApplicationID: "app-1", Status: "success", TotalTokens: 50, Cost: 5},
+	}).Error)
+
+	// Empty, single and combined filters share [start, end) bounds; paging never limits totals.
+	for _, tc := range []struct {
+		name  string
+		query UsageQuery
+		count int64
+	}{
+		{"all", UsageQuery{}, 5},
+		{"project", UsageQuery{ProjectID: "project-1"}, 4},
+		{"application", UsageQuery{ApplicationID: "app-1"}, 3},
+		{"user", UsageQuery{UserID: "alice"}, 2},
+		{"provider", UsageQuery{Provider: "other"}, 1},
+		{"model", UsageQuery{Model: "mini"}, 2},
+		{"session", UsageQuery{SessionID: "child"}, 1},
+		{"parent", UsageQuery{ParentSessionID: "root"}, 1},
+		{"agent", UsageQuery{AgentName: "reviewer"}, 1},
+		{"tree", UsageQuery{TreeSessionID: "root"}, 2},
+		{"subagent", UsageQuery{IsSubagent: ptr(true)}, 2},
+		{"not-subagent", UsageQuery{IsSubagent: ptr(false)}, 3},
+		{"fork", UsageQuery{IsFork: ptr(true)}, 1},
+		{"not-fork", UsageQuery{IsFork: ptr(false)}, 4},
+		{"window", UsageQuery{StartTime: &start, EndTime: &end}, 2},
+		{"empty", UsageQuery{EndTime: &start}, 0},
+		{"combined", UsageQuery{ProjectID: "project-1", ApplicationID: "app-1", UserID: "alice", Provider: "other", Model: "mini", TreeSessionID: "root", SessionID: "child", ParentSessionID: "root", AgentName: "reviewer", IsSubagent: ptr(true), IsFork: ptr(true), StartTime: &start, EndTime: &end}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			listQuery := tc.query
+			listQuery.Limit, listQuery.Offset = 0, 0
+			rows, total, err := store.ListUsage(ctx, listQuery)
+			require.NoError(t, err)
+			require.Equal(t, tc.count, total)
+			tc.query.Limit, tc.query.Offset = 1, 1000
+			summary, err := store.SummarizeUsage(ctx, tc.query)
+			require.NoError(t, err)
+			require.Equal(t, total, summary.Requests)
+			var cost float64
+			var tokens, successes, failures, cancellations int64
+			for _, row := range rows {
+				cost += row.Cost
+				tokens += int64(row.TotalTokens)
+				if row.Status == "success" {
+					successes++
+				} else if row.Status == "error" {
+					failures++
+				} else if row.Status == "cancelled" {
+					cancellations++
+				}
+			}
+			require.Equal(t, successes, summary.SuccessfulRequests)
+			require.Equal(t, failures, summary.FailedRequests)
+			require.Equal(t, cancellations, summary.CancelledRequests)
+			require.Equal(t, tokens, summary.TotalTokens)
+			require.InDelta(t, cost, summary.Cost, 0.000001)
+			if tc.count == 0 {
+				require.Equal(t, UsageSummary{}, summary)
+			}
+		})
+	}
 }
 
 func TestListApplicationsReturnsRows(t *testing.T) {
@@ -122,6 +266,88 @@ func TestBackfillProjectionDoesNotAdvanceCheckpoint(t *testing.T) {
 	checkpoint, err := store.Checkpoint(context.Background())
 	require.NoError(t, err)
 	require.True(t, checkpoint.Watermark.IsZero())
+}
+
+type partialUsageReader struct{}
+
+func (partialUsageReader) ScanUsageLogs(_ context.Context, visit func([]logstore.Log) error) error {
+	return visit(nil)
+}
+
+func TestReconcileUsageDoesNotDeleteLedgerForPartialReader(t *testing.T) {
+	store, _ := testControlPlaneStore(t)
+	ctx := context.Background()
+	project := &Project{Name: "Partial reader"}
+	require.NoError(t, store.CreateProject(ctx, project))
+	app := &Application{ProjectID: project.ID, Name: "Partial"}
+	require.NoError(t, store.CreateApplication(ctx, app))
+	key, err := store.CreateApplicationKey(ctx, app.ID, "partial-key", "", nil, "test")
+	require.NoError(t, err)
+	_, err = store.ProjectLogs(ctx, []logstore.Log{{
+		ID: "partial-source", Timestamp: time.Now().UTC(), VirtualKeyID: ptr(key.VirtualKeyID), Status: "success",
+	}})
+	require.NoError(t, err)
+
+	require.NoError(t, store.ReconcileUsage(ctx, partialUsageReader{}))
+	_, total, err := store.ListUsage(ctx, UsageQuery{ApplicationID: app.ID})
+	require.NoError(t, err)
+	require.EqualValues(t, 1, total)
+}
+
+// completeSnapshotReader reports a complete source snapshot, so the reconciler
+// is allowed to delete ledger rows whose source log disappeared.
+type completeSnapshotReader struct {
+	logs []logstore.Log
+}
+
+func (r completeSnapshotReader) ScanUsageLogs(_ context.Context, visit func([]logstore.Log) error) error {
+	return visit(r.logs)
+}
+
+func (completeSnapshotReader) UsageLogSnapshotComplete() bool { return true }
+
+// TestReconcileUsageKeepsUnboundRowsUnderCompleteSnapshot pins the billing
+// contract for unbound traffic: a terminal log without a virtual key is
+// projected under the default application and must survive the stale-entry
+// cleanup that a complete snapshot enables. Deleting it silently drops
+// unassigned usage from the ledger, which is the production regression the
+// audit.3 release deliberately fixed by keeping "Unassigned" attribution.
+func TestReconcileUsageKeepsUnboundRowsUnderCompleteSnapshot(t *testing.T) {
+	store, cs := testControlPlaneStore(t)
+	ctx := context.Background()
+	active := true
+	require.NoError(t, cs.CreateVirtualKey(ctx, &configtables.TableVirtualKey{ID: "vk-complete", Name: "vk-complete", Value: *schemas.NewSecretVar("sk-complete"), IsActive: &active, CreatedAt: time.Now(), UpdatedAt: time.Now()}))
+	project := &Project{Name: "Complete snapshot"}
+	require.NoError(t, store.CreateProject(ctx, project))
+	app := &Application{ProjectID: project.ID, Name: "Worker"}
+	require.NoError(t, store.CreateApplication(ctx, app))
+	_, err := store.BindVirtualKey(ctx, app.ID, "vk-complete", nil)
+	require.NoError(t, err)
+
+	now := time.Now().UTC()
+	require.NoError(t, store.ReconcileUsage(ctx, completeSnapshotReader{logs: []logstore.Log{
+		{ID: "log-bound", Timestamp: now, Status: "success", VirtualKeyID: ptr("vk-complete"), PromptTokens: 1, CompletionTokens: 1, TotalTokens: 2},
+		{ID: "log-unbound", Timestamp: now.Add(time.Second), Status: "success", PromptTokens: 3, CompletionTokens: 4, TotalTokens: 7},
+	}}))
+
+	boundRows, boundTotal, err := store.ListUsage(ctx, UsageQuery{ApplicationID: app.ID})
+	require.NoError(t, err)
+	require.EqualValues(t, 1, boundTotal)
+	require.Equal(t, "log-bound", boundRows[0].SourceLogID)
+
+	unboundRows, unboundTotal, err := store.ListUsage(ctx, UsageQuery{ApplicationID: "default"})
+	require.NoError(t, err)
+	require.EqualValues(t, 1, unboundTotal, "unbound terminal usage must stay billable under the default application")
+	require.Equal(t, "log-unbound", unboundRows[0].SourceLogID)
+	require.Empty(t, unboundRows[0].VirtualKeyID)
+
+	// A source row that is gone from the complete snapshot must be dropped.
+	require.NoError(t, store.ReconcileUsage(ctx, completeSnapshotReader{logs: []logstore.Log{
+		{ID: "log-bound", Timestamp: now, Status: "success", VirtualKeyID: ptr("vk-complete"), PromptTokens: 1, CompletionTokens: 1, TotalTokens: 2},
+	}}))
+	_, unboundTotal, err = store.ListUsage(ctx, UsageQuery{ApplicationID: "default"})
+	require.NoError(t, err)
+	require.Zero(t, unboundTotal, "a source row that left the snapshot is stale and must be deleted")
 }
 
 func TestProjectLogsAdvancesCheckpointForUnboundLogs(t *testing.T) {

@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 shopt -s nullglob
+source "$(dirname "$0")/semver.sh"
+source "$(dirname "$0")/release-state.sh"
+source "$(dirname "$0")/r2-bucket.sh"
+source "$(dirname "$0")/release-artifacts.sh"
 
 # Detect what components need to be released based on version changes
 # Usage: ./detect-all-changes.sh
@@ -24,31 +28,15 @@ CHANGED_PLUGINS="[]"
 validate_version() {
   local value="$1"
   local name="$2"
-  # Anchored, and a regex rather than a glob: a `case` pattern like
-  # [0-9]*.[0-9]*.[0-9]* looks structural but is not, because each `*` matches
-  # anything - it accepted 1x.2.3, 1.2.3rc1 and 1.2.3.4. Three numeric components are
-  # required, and a suffix is permitted only after PATCH and only when introduced by
-  # `-` or `+`. The suffix quantifier is `+`, not `*`: a separator introducing nothing
-  # (1.2.3- / 1.2.3+) is malformed per Semantic Versioning 2.0.0 clauses 9 and 10,
-  # which both require that identifiers MUST NOT be empty - and it is the shape a
-  # truncated version file takes, which is worth catching here rather than at tag time.
-  if [[ ! "$value" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9.+_-]+)?$ ]]; then
-    echo "::error::refusing malformed $name version: '$value' (expected MAJOR.MINOR.PATCH, optionally v-prefixed, with an optional -suffix)" >&2
+  # Delegate to the one strict SemVer 2.0.0 validator. It rejects build metadata
+  # because Docker tags, R2 prefixes and release tags cannot carry `+`; accepting
+  # it here would create a version only some artifacts can represent. Every value
+  # read below is interpolated with ${{ }} into downstream `run:` blocks, so
+  # validation must happen at this entry point.
+  if ! is_semver "${value#v}"; then
+    echo "::error::refusing malformed $name version: '$value' (strict SemVer 2.0.0 without build metadata)" >&2
     return 1
   fi
-  # A second, independent check on the character set. The regex above already implies
-  # it, so this is belt-and-braces: it is what keeps a future loosening of the shape
-  # pattern from silently re-admitting shell metacharacters. The set is deliberately wide
-  # enough for the prerelease shapes this repo actually ships - v2.0.0-prerelease1,
-  # and multi-hyphen forms like v1.5.0-prerelease3-ajhfix-base - because a guard that
-  # false-rejects blocks a release, and every character admitted here is inert to a
-  # shell.
-  case "$value" in
-    *[!v0-9.A-Za-z_+-]*)
-      echo "::error::refusing $name version with unexpected characters: '$value'" >&2
-      return 1
-      ;;
-  esac
 }
 
 # Plugin names travel the same way and by a sharper edge: they are collected into the
@@ -76,9 +64,48 @@ validate_plugin_name() {
 }
 
 # Get current versions
-CORE_VERSION=$(cat core/version)
-FRAMEWORK_VERSION=$(cat framework/version)
-TRANSPORT_VERSION=$(cat transports/version)
+CORE_VERSION=$(read_semver_file core/version)
+FRAMEWORK_VERSION=$(read_semver_file framework/version)
+TRANSPORT_VERSION=$(read_semver_file transports/version)
+
+# A panel/UI or production-image change without a version bump would otherwise
+# ship no candidate: the previous release tag means "already released". Compare
+# against the latest transport release baseline, not just HEAD^, so a panel
+# change buried in an earlier commit cannot be masked by an existing tag.
+BASE_TRANSPORT_TAG=""
+for candidate in $(git tag -l "transports/v*" | sort -V -r); do
+  candidate_commit=$(git rev-list -n 1 "$candidate")
+  git merge-base --is-ancestor "$candidate_commit" HEAD || continue
+  if release_check "$candidate"; then
+    if release_is_draft "$candidate"; then
+      echo "ℹ️ Skipping draft release $candidate as a panel baseline"
+      continue
+    else
+      draft_status=$?
+      if [ "$draft_status" -ne 1 ]; then
+        echo "❌ Could not determine draft state for $candidate" >&2
+        exit 1
+      fi
+    fi
+    BASE_TRANSPORT_TAG="$candidate"
+    break
+  else
+    status=$?
+    if [ "$status" -ne 1 ]; then
+      echo "❌ Could not determine release state for $candidate" >&2
+      exit 1
+    fi
+  fi
+done
+if [ -n "$BASE_TRANSPORT_TAG" ]; then
+  if ! git diff --quiet "$BASE_TRANSPORT_TAG" HEAD -- panel transports/Dockerfile transports/Dockerfile.redhat .dockerignore enterprise/employee-portal docs ':(exclude)docs/changelogs' ':(exclude)docs/docs.json'; then
+    BASE_VERSION=$(git show "$BASE_TRANSPORT_TAG:transports/version" 2>/dev/null | read_semver_stdin) || { echo "❌ Invalid transports/version at $BASE_TRANSPORT_TAG" >&2; exit 1; }
+    if [ "$BASE_VERSION" = "$TRANSPORT_VERSION" ]; then
+      echo "❌ panel/Dockerfile changed since $BASE_TRANSPORT_TAG without bumping transports/version; refusing to skip the release" >&2
+      exit 1
+    fi
+  fi
+fi
 
 validate_version "$CORE_VERSION" "core"
 validate_version "$FRAMEWORK_VERSION" "framework"
@@ -91,13 +118,65 @@ echo "   Transport: $TRANSPORT_VERSION"
 
 START_FROM="none"
 
+# A tag is a valid released marker only when it exists and is in HEAD history. A
+# same-name branch or a tag from an unrelated history must fail closed instead of
+# suppressing a release.
+tag_exists() {
+  TAG_RELEASE_MISSING="false"
+  local tag="$1" path="$2"
+  git rev-parse --verify "refs/tags/$tag" >/dev/null 2>&1 || return 1
+  local commit
+  commit=$(git rev-list -n 1 "$tag")
+  if ! git merge-base --is-ancestor "$commit" HEAD; then
+    echo "❌ Tag $tag is not in HEAD history; refusing to treat it as released" >&2
+    exit 1
+  fi
+  # A tag is only evidence for the current release when it points at HEAD, or
+  # when the package content since the tag has not changed. Otherwise an old tag
+  # would mask a needed release for a version that should have been bumped.
+  if [ "$commit" != "$(git rev-parse HEAD)" ] && ! git diff --quiet "$tag" HEAD -- "$path"; then
+    echo "❌ Tag $tag points at $commit but $path has changed since then; bump the version" >&2
+    exit 1
+  fi
+  local status
+  if release_check "$tag"; then
+    if release_is_draft "$tag"; then
+      TAG_RELEASE_MISSING="true"
+      return 1
+    else
+      status=$?
+      if [ "$status" -ne 1 ]; then
+        echo "❌ Could not determine draft state for $tag" >&2
+        exit 1
+      fi
+    fi
+    return 0
+  else
+    status=$?
+  fi
+  if [ "$status" -ne 1 ]; then
+    echo "❌ Could not determine release state for $tag" >&2
+    exit 1
+  fi
+  if [ "$commit" = "$(git rev-parse HEAD)" ]; then
+    TAG_RELEASE_MISSING="true"
+    return 1
+  fi
+  echo "❌ Tag $tag exists but its GitHub release is missing and the tag is not at HEAD; manual recovery is required" >&2
+  exit 1
+}
+
+
 # Check Core
 echo ""
 echo "🔧 Checking core..."
 CORE_TAG="core/v${CORE_VERSION}"
-if git rev-parse --verify "$CORE_TAG" >/dev/null 2>&1; then
+if tag_exists "$CORE_TAG" core; then
   echo "   ⏭️ Tag $CORE_TAG already exists"
 else
+  if [ "$TAG_RELEASE_MISSING" = "true" ]; then
+    CORE_NEEDS_RELEASE="true"
+  fi
   # Extract major.minor track from version (e.g., "1.3.55" -> "1.3", "1.4.0-prerelease1" -> "1.4")
   CORE_BASE_VERSION=$(echo "$CORE_VERSION" | sed 's/-.*$//')
   CORE_MAJOR_MINOR=$(echo "$CORE_BASE_VERSION" | cut -d. -f1,2)
@@ -145,9 +224,12 @@ fi
 echo ""
 echo "📦 Checking framework..."
 FRAMEWORK_TAG="framework/v${FRAMEWORK_VERSION}"
-if git rev-parse --verify "$FRAMEWORK_TAG" >/dev/null 2>&1; then
+if tag_exists "$FRAMEWORK_TAG" framework; then
   echo "   ⏭️ Tag $FRAMEWORK_TAG already exists"
 else
+  if [ "$TAG_RELEASE_MISSING" = "true" ]; then
+    FRAMEWORK_NEEDS_RELEASE="true"
+  fi
   # Extract major.minor track from version (e.g., "1.3.55" -> "1.3", "1.4.0-prerelease1" -> "1.4")
   FRAMEWORK_BASE_VERSION=$(echo "$FRAMEWORK_VERSION" | sed 's/-.*$//')
   FRAMEWORK_MAJOR_MINOR=$(echo "$FRAMEWORK_BASE_VERSION" | cut -d. -f1,2)
@@ -195,7 +277,7 @@ echo "🔌 Checking plugins..."
 PLUGIN_CHANGES=()
 
 for plugin_dir in plugins/*/; do
-  if [ ! -d "$plugin_dir" ]; then
+  if [ ! -d "$plugin_dir" ] || [ ! -f "${plugin_dir}go.mod" ]; then
     continue
   fi
 
@@ -208,7 +290,7 @@ for plugin_dir in plugins/*/; do
     continue
   fi
 
-  current_version=$(cat "$version_file" | tr -d '\n\r')
+  current_version=$(read_semver_file "$version_file")
   if [ -z "$current_version" ]; then
     echo "   ⚠️ Empty version file for: $plugin_name"
     continue
@@ -222,8 +304,13 @@ for plugin_dir in plugins/*/; do
   tag_name="plugins/${plugin_name}/v${current_version}"
   echo "   📦 Plugin: $plugin_name (v$current_version)"
 
-  if git rev-parse --verify "$tag_name" >/dev/null 2>&1; then
+  if tag_exists "$tag_name" "plugins/${plugin_name}"; then
     echo "      ⏭️ Tag already exists"
+    continue
+  fi
+  if [ "$TAG_RELEASE_MISSING" = "true" ]; then
+    echo "      🏷️ Tag exists but its GitHub release is missing - plugin release needed"
+    PLUGIN_CHANGES+=("$plugin_name")
     continue
   fi
 
@@ -286,19 +373,116 @@ DOCKER_TAG_EXISTS="false"
 
 # Check if Git tag exists
 GIT_TAG_EXISTS="false"
-if git rev-parse --verify "$TRANSPORT_TAG" >/dev/null 2>&1; then
-  echo "   ⏭️ Git tag $TRANSPORT_TAG already exists"
-  GIT_TAG_EXISTS="true"
+if tag_exists "$TRANSPORT_TAG" transports; then
+  if release_is_draft "$TRANSPORT_TAG"; then
+    draft_status=0
+  else
+    draft_status=$?
+  fi
+  if [ "$draft_status" -eq 0 ]; then
+    echo "   🏷️ Draft release $TRANSPORT_TAG awaits promotion - transport release needed"
+    BIFROST_HTTP_NEEDS_RELEASE="true"
+  elif [ "$draft_status" -ne 1 ]; then
+    echo "❌ Could not determine draft state for $TRANSPORT_TAG" >&2
+    exit 1
+  else
+    echo "   ⏭️ Git tag $TRANSPORT_TAG already exists"
+    # An existing transport release is only usable when all five platform
+    # binaries and checksums are actually present in R2.
+    validate_r2_bucket
+    R2_LISTING=$(aws s3 ls --recursive "s3://$R2_BUCKET/bifrost/v${TRANSPORT_VERSION}/" \
+      --endpoint-url "$(printf '%s' "$R2_ENDPOINT" | tr -d '[:space:]')" \
+      --profile "${R2_AWS_PROFILE:-R2}")
+    VERSION_MARKER=$(aws s3 cp "s3://$R2_BUCKET/bifrost/v${TRANSPORT_VERSION}/version.txt" - \
+      --endpoint-url "$(printf '%s' "$R2_ENDPOINT" | tr -d '[:space:]')" \
+      --profile "${R2_AWS_PROFILE:-R2}" 2>/dev/null || true)
+    if [ "$VERSION_MARKER" != "v${TRANSPORT_VERSION#v}" ] \
+      || [ -z "$R2_LISTING" ] \
+      || ! require_platform_listing "$R2_LISTING" bifrost-http "${BIFROST_HTTP_PLATFORMS[@]}" \
+      || ! require_remote_platform_digest "$(printf '%s' "$R2_ENDPOINT" | tr -d '[:space:]')" "$R2_BUCKET" bifrost "$TRANSPORT_VERSION" bifrost-http "${BIFROST_HTTP_PLATFORMS[@]}"; then
+      echo "🔁 Transport release $TRANSPORT_TAG has incomplete R2 artifacts - repair needed"
+      BIFROST_HTTP_NEEDS_RELEASE="true"
+    else
+      GIT_TAG_EXISTS="true"
+      if [[ "$TRANSPORT_VERSION" != *-* ]]; then
+        LATEST_LISTING=$(aws s3 ls --recursive "s3://$R2_BUCKET/bifrost/latest/" \
+          --endpoint-url "$(printf '%s' "$R2_ENDPOINT" | tr -d '[:space:]')" \
+          --profile "${R2_AWS_PROFILE:-R2}")
+        LATEST_VERSION=$(aws s3 cp "s3://$R2_BUCKET/bifrost/latest/version.txt" - \
+          --endpoint-url "$(printf '%s' "$R2_ENDPOINT" | tr -d '[:space:]')" \
+          --profile "${R2_AWS_PROFILE:-R2}" 2>/dev/null || true)
+        if [ -z "$LATEST_LISTING" ] \
+          || [ "$LATEST_VERSION" != "v${TRANSPORT_VERSION#v}" ] \
+          || ! require_platform_listing "$LATEST_LISTING" bifrost-http "${BIFROST_HTTP_PLATFORMS[@]}" \
+          || ! require_remote_prefix_digest "$(printf '%s' "$R2_ENDPOINT" | tr -d '[:space:]')" "$R2_BUCKET" "bifrost/latest" bifrost-http "${BIFROST_HTTP_PLATFORMS[@]}"; then
+          echo "🔁 bifrost/latest is missing or does not match v${TRANSPORT_VERSION} - latest repair needed"
+          BIFROST_HTTP_NEEDS_RELEASE="true"
+          GIT_TAG_EXISTS="false"
+        fi
+      fi
+    fi
+  fi
+elif [ "$TAG_RELEASE_MISSING" = "true" ]; then
+  echo "   🏷️ Git tag exists but its GitHub release is missing - transport release needed"
+  BIFROST_HTTP_NEEDS_RELEASE="true"
 fi
 
-# Check if Docker tag exists on DockerHub
+# A tag only counts as published when the manifest exists and contains both
+# architectures. Checking every registry/edition lets a failed GHCR mirror or a
+# missing UBI9 manifest trigger an idempotent Docker repair on rerun.
+manifest_complete() {
+  local image="$1" json
+  json=$(docker manifest inspect "$image" 2>/dev/null) || return 1
+  jq -e '((.manifests // []) | map(.platform.architecture) | (index("amd64") != null and index("arm64") != null))' <<<"$json" >/dev/null
+}
+
 echo "   🐳 Checking DockerHub for tag v${TRANSPORT_VERSION}..."
-DOCKER_CHECK_RESPONSE=$(curl -s "https://registry.hub.docker.com/v2/repositories/maximhq/bifrost/tags/v${TRANSPORT_VERSION}/" 2>/dev/null || echo "")
-if [ -n "$DOCKER_CHECK_RESPONSE" ] && echo "$DOCKER_CHECK_RESPONSE" | grep -q '"name"'; then
+DOCKER_ERR=$(mktemp)
+DOCKER_CODE=$(curl -sS -o "$DOCKER_ERR" -w '%{http_code}' "https://registry.hub.docker.com/v2/repositories/maximhq/bifrost/tags/v${TRANSPORT_VERSION}/" || true)
+if [ -z "$DOCKER_CODE" ]; then DOCKER_CODE=000; fi
+if [ "$DOCKER_CODE" = "200" ] && grep -q '"name"' "$DOCKER_ERR"; then
+  rm -f "$DOCKER_ERR"
   echo "   ⏭️ Docker tag v${TRANSPORT_VERSION} already exists on DockerHub"
   DOCKER_TAG_EXISTS="true"
-else
+elif [ "$DOCKER_CODE" = "404" ]; then
+  rm -f "$DOCKER_ERR"
   echo "   ❌ Docker tag v${TRANSPORT_VERSION} not found on DockerHub"
+  DOCKER_TAG_EXISTS="false"
+else
+  echo "   ❌ Could not determine Docker Hub state (HTTP $DOCKER_CODE)" >&2
+  cat "$DOCKER_ERR" >&2
+  rm -f "$DOCKER_ERR"
+  exit 1
+fi
+
+if [ "$DOCKER_TAG_EXISTS" = "true" ]; then
+  GHCR_REPO="$(printf '%s' "${GITHUB_REPOSITORY:-}" | tr '[:upper:]' '[:lower:]')"
+  if [ -z "$GHCR_REPO" ]; then
+    echo "❌ GITHUB_REPOSITORY is required to verify GHCR images" >&2
+    exit 1
+  fi
+  for image in \
+    "docker.io/maximhq/bifrost:v${TRANSPORT_VERSION}" \
+    "ghcr.io/${GHCR_REPO}:v${TRANSPORT_VERSION}" \
+    "docker.io/maximhq/bifrost:v${TRANSPORT_VERSION}-ubi9" \
+    "ghcr.io/${GHCR_REPO}:v${TRANSPORT_VERSION}-ubi9"; do
+    if ! manifest_complete "$image"; then
+      echo "   ❌ Missing or incomplete manifest: $image"
+      DOCKER_TAG_EXISTS="false"
+    fi
+  done
+  if [[ "$TRANSPORT_VERSION" != *-* ]]; then
+    for image in \
+      "docker.io/maximhq/bifrost:latest" \
+      "ghcr.io/${GHCR_REPO}:latest" \
+      "docker.io/maximhq/bifrost:latest-ubi9" \
+      "ghcr.io/${GHCR_REPO}:latest-ubi9"; do
+      if ! manifest_complete "$image"; then
+        echo "   ❌ Missing or incomplete latest manifest: $image"
+        DOCKER_TAG_EXISTS="false"
+      fi
+    done
+  fi
 fi
 
 # Determine if release is needed

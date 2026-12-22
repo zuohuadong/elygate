@@ -1,12 +1,16 @@
 <script lang="ts">
 	import { getAppName } from '../lib/branding';
 	import { onMount } from 'svelte';
+	import { withBasePath } from '../lib/base-path';
 	import { useTranslation } from '@svadmin/core/i18n';
 	import { displayValue, getTotal, isJsonRecord, requestJson, type JsonRecord } from '../lib/api';
 	import { displayError, parseJsonObject, prettyJson, csv } from '../lib/forms';
+	import { confirmAction } from '../lib/confirm.svelte';
 	import { isSafeOAuthRedirect } from '../lib/oauth-consent';
 	import { columnValueFor } from '../lib/columns';
 	import { formatPagination } from '../lib/display-format';
+	import { X } from '@lucide/svelte';
+	import McpExposureField from '../lib/McpExposureField.svelte';
 	import {
 		buildLibraryClientPayload,
 		buildMcpClientPayload,
@@ -18,6 +22,10 @@
 		createEmptyMcpClientDraft,
 		localizeMcpCatalogDescription,
 		localizeMcpCatalogValue,
+		mcpClientFilterFacets,
+		mcpExposureDraft,
+		mcpMaxProtocolVersions,
+		mcpOriginalPromptName,
 		refreshMcpData,
 		type McpClientDraft,
 	} from '../lib/mcp-management';
@@ -130,6 +138,14 @@
 			const payload = await requestJson<unknown>(path);
 			records = recordList(payload, key);
 			total = getTotal(payload, records.length);
+			if (mode === 'clients') {
+				// Accumulated across refreshes, so a filter's options never collapse to
+				// just what the current page happens to hold.
+				filterData = mcpClientFilterFacets(records, filterData);
+				connectionTypes = connectionTypes.filter((item) => facet('connection_types').includes(item));
+				authTypes = authTypes.filter((item) => facet('auth_types').includes(item));
+				states = states.filter((item) => facet('states').includes(item));
+			}
 			if (total > 0 && offset >= total) { offset = Math.floor((total - 1) / pageSize) * pageSize; await load(); }
 		} catch (cause) {
 			error = displayError(cause, text('加载失败。', 'Failed to load.'));
@@ -155,18 +171,8 @@
 	async function loadFilterMetadata(): Promise<void> {
 		const requestedMode = mode;
 		if (mode === 'clients') {
-			let filtersPayload: unknown;
-			try {
-				filtersPayload = await requestJson<unknown>('/api/mcp/clients/filterdata');
-			} catch {
-				return;
-			}
-			if (mode !== requestedMode) return;
-			if (!isJsonRecord(filtersPayload)) return;
-			filterData = filtersPayload;
-			connectionTypes = connectionTypes.filter((item) => facet('connection_types').includes(item));
-			authTypes = authTypes.filter((item) => facet('auth_types').includes(item));
-			states = states.filter((item) => facet('states').includes(item));
+			// The clients endpoint has no filterdata sibling; load() accumulates the
+			// facets from the page it just fetched, so this path stays off the wire.
 			return;
 		}
 		if (mode !== 'library') { filterData = {}; return; }
@@ -205,6 +211,7 @@
 
 	function openCreateClient(): void {
 		editingClientId = '';
+		selected = null;
 		clientDraft = createEmptyMcpClientDraft();
 		modal = 'client';
 		error = '';
@@ -214,9 +221,14 @@
 		const config = clientConfig(record);
 		const connection = isJsonRecord(config.connection_string) ? config.connection_string : {};
 		const stdio = isJsonRecord(config.stdio_config) ? config.stdio_config : {};
+		let exposureDraft: ReturnType<typeof mcpExposureDraft>;
+		try { exposureDraft = mcpExposureDraft(config); }
+		catch (cause) { error = validationMessage(cause); return; }
+		selected = record;
 		editingClientId = clientId(record);
 		clientDraft = {
 			...createEmptyMcpClientDraft(),
+			...exposureDraft,
 			name: stringValue(config.name),
 			connectionType: config.connection_type === 'stdio' || config.connection_type === 'sse' ? config.connection_type : 'http',
 			connectionValue: stringValue(connection.value || connection.ref),
@@ -240,6 +252,7 @@
 	}
 
 	function validationMessage(cause: unknown): string {
+		if (cause instanceof SyntaxError) return text('名单必须为有效的 JSON 字符串数组。', 'Allowlist must be a valid JSON array of strings.');
 		if (!(cause instanceof Error)) return text('保存失败。', 'Failed to save.');
 		const messages: Record<string, string> = {
 			'name-required': text('名称为必填项。', 'Name is required.'),
@@ -248,6 +261,8 @@
 			'connection-required': text('连接地址为必填项。', 'Connection URL is required.'),
 			'header-keys-required': text('按用户请求头认证至少需要一个请求头名称。', 'Per-user headers require at least one header name.'),
 			'invalid-number': text('时间间隔必须是非负数字。', 'Intervals must be non-negative numbers.'),
+			'invalid-exposure-list': text('暴露名单必须是无重复的字符串 JSON 数组，且 * 不能与其他值混用。', 'Exposure lists must be JSON arrays of unique strings. * cannot be combined with other values.'),
+			'invalid-protocol-version': text('协议版本不在当前服务端支持范围内。', 'Protocol version is not supported by the current server.'),
 		};
 		return messages[cause.message] ?? cause.message;
 	}
@@ -272,7 +287,7 @@
 		const id = clientId(record);
 		if (!id || busyId) return;
 		const config = clientConfig(record);
-		if (action === 'delete' && !window.confirm(text(`确认删除 MCP 客户端 ${stringValue(config.name)}？`, `Delete MCP client ${stringValue(config.name)}?`))) return;
+		if (action === 'delete' && !(await confirmAction({ message: text(`确认删除 MCP 客户端 ${stringValue(config.name)}？`, `Delete MCP client ${stringValue(config.name)}?`), variant: 'danger' }))) return;
 		busyId = id; error = ''; notice = '';
 		try {
 			if (action === 'reconnect') await requestJson<unknown>(`/api/mcp/client/${encodeURIComponent(id)}/reconnect`, { method: 'POST' });
@@ -358,7 +373,7 @@
 	async function libraryAction(record: JsonRecord | null, action: 'sync' | 'delete'): Promise<void> {
 		const id = record ? recordId(record) : 'sync';
 		if (busyId) return;
-		if (action === 'delete' && record && !window.confirm(text(`从目录移除 ${stringValue(record.name)}？已安装实例不受影响。`, `Remove ${stringValue(record.name)} from the library? Installed instances are unaffected.`))) return;
+		if (action === 'delete' && record && !(await confirmAction({ message: text(`从目录移除 ${stringValue(record.name)}？已安装实例不受影响。`, `Remove ${stringValue(record.name)} from the library? Installed instances are unaffected.`), variant: 'danger' }))) return;
 		busyId = id; error = '';
 		try {
 			await requestJson<unknown>(action === 'sync' ? '/api/mcp/library/force-sync' : `/api/mcp/library/${encodeURIComponent(id)}`, { method: action === 'sync' ? 'POST' : 'DELETE' });
@@ -373,10 +388,10 @@
 		if (!id || busyId) return;
 		if (record.kind === 'flow' && action === 'reauth') {
 			const suffix = record.auth_kind === 'headers' ? '&kind=headers' : '';
-			window.location.assign(`/workspace/mcp-sessions/auth?flow=${encodeURIComponent(id)}${suffix}`);
+			window.location.assign(withBasePath(`/workspace/mcp-sessions/auth?flow=${encodeURIComponent(id)}${suffix}`));
 			return;
 		}
-		if (action === 'revoke' && !window.confirm(text('确认撤销该 MCP 凭据？', 'Revoke this MCP credential?'))) return;
+		if (action === 'revoke' && !(await confirmAction({ message: text('确认撤销该 MCP 凭据？', 'Revoke this MCP credential?'), variant: 'danger' }))) return;
 		busyId = id; error = '';
 		try {
 			if (action === 'reauth') {
@@ -393,7 +408,7 @@
 
 	async function revokeGrant(record: JsonRecord): Promise<void> {
 		const id = recordId(record);
-		if (!id || busyId || !window.confirm(text('确认撤销该 OAuth 授权？', 'Revoke this OAuth grant?'))) return;
+		if (!id || busyId || !(await confirmAction({ message: text('确认撤销该 OAuth 授权？', 'Revoke this OAuth grant?'), variant: 'danger' }))) return;
 		busyId = id; error = '';
 		try { await requestJson<unknown>(`/api/oauth2/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }); notice = text('OAuth 授权已撤销。', 'OAuth grant revoked.'); await refreshData(); }
 		catch (cause) { error = displayError(cause, text('撤销失败。', 'Failed to revoke.')); }
@@ -403,6 +418,11 @@
 	function setViewMode(next: 'table' | 'grid'): void {
 		viewMode = next;
 		try { window.localStorage.setItem('mcp-library-view-mode', next); } catch { /* 保留内存偏好 */ }
+	}
+
+	function showMcpModal(dialog: HTMLDialogElement): () => void {
+		dialog.showModal();
+		return () => dialog.close();
 	}
 
 	onMount(() => {
@@ -418,7 +438,7 @@
 		<div><p class="eyebrow">{getAppName()} / {text('MCP 管理', 'MCP management')}</p><h1>{mode === 'clients' ? text('MCP 客户端', 'MCP Clients') : mode === 'library' ? text('MCP 服务库', 'MCP Server Library') : mode === 'sessions' ? text('MCP 认证会话', 'MCP Auth Sessions') : text('OAuth 授权', 'OAuth Grants')}</h1><p>{mode === 'clients' ? text('管理 MCP 连接、认证、工具、虚拟密钥范围和运行状态。', 'Manage MCP connections, authentication, tools, virtual-key scope, and runtime state.') : mode === 'library' ? text('浏览、筛选、发布并安装同步的 MCP 服务目录。', 'Browse, filter, publish, and install servers from the synced MCP catalog.') : mode === 'sessions' ? text('查看按用户、虚拟密钥或会话绑定的 OAuth 与请求头凭据。', 'Inspect OAuth and header credentials bound to users, virtual keys, or sessions.') : text('管理通过 MCP OAuth 同意流程签发的下游授权。', 'Manage downstream grants issued through the MCP OAuth consent flow.')}</p></div>
 		<div class="heading-actions">
 			{#if mode === 'clients'}<button class="primary" type="button" onclick={openCreateClient}>+ {text('新增客户端', 'New client')}</button>{/if}
-			{#if mode === 'library'}<div class="view-toggle"><button class:active={viewMode === 'table'} type="button" onclick={() => setViewMode('table')}>{text('表格', 'Table')}</button><button class:active={viewMode === 'grid'} type="button" onclick={() => setViewMode('grid')}>{text('卡片', 'Grid')}</button></div><button type="button" onclick={() => void openLibrarySettings()}>{text('目录设置', 'Library settings')}</button><button type="button" onclick={() => void libraryAction(null, 'sync')}>{text('立即同步', 'Sync now')}</button><button class="primary" type="button" onclick={openLibraryCreate}>+ {text('发布服务', 'Publish server')}</button>{/if}
+			{#if mode === 'library'}<div class="view-toggle"><button class={{ active: viewMode === 'table' }} type="button" onclick={() => setViewMode('table')}>{text('表格', 'Table')}</button><button class={{ active: viewMode === 'grid' }} type="button" onclick={() => setViewMode('grid')}>{text('卡片', 'Grid')}</button></div><button type="button" onclick={() => void openLibrarySettings()}>{text('目录设置', 'Library settings')}</button><button type="button" onclick={() => void libraryAction(null, 'sync')}>{text('立即同步', 'Sync now')}</button><button class="primary" type="button" onclick={openLibraryCreate}>+ {text('发布服务', 'Publish server')}</button>{/if}
 		</div>
 	</header>
 	{#if error}<div class="notice error" role="alert">{error}</div>{/if}
@@ -458,7 +478,7 @@
 			{:else}<div class="empty">{isLoading ? text('加载中…', 'Loading…') : text('没有匹配的目录项。', 'No matching catalog entries.')}</div>{/each}
 		</div>
 	{:else}
-		<div class="table-wrap" class:loading={isLoading}><table><thead><tr>
+		<div class={["table-wrap", { loading: isLoading }]}><table><thead><tr>
 			{#if mode === 'clients'}<th>{text('名称', 'Name')}</th><th>{text('连接', 'Connection')}</th><th>{text('认证', 'Authentication')}</th><th>{text('状态', 'State')}</th><th>{text('工具', 'Tools')}</th><th>{text('访问范围', 'Scope')}</th>{/if}
 			{#if mode === 'library'}<th>{text('服务', 'Server')}</th><th>{text('分类', 'Category')}</th><th>{text('连接', 'Connection')}</th><th>{text('认证', 'Authentication')}</th><th>{text('标签', 'Tags')}</th><th>{text('来源', 'Source')}</th>{/if}
 			{#if mode === 'sessions'}<th>{text('MCP 服务', 'MCP server')}</th><th>{text('类型', 'Type')}</th><th>{text('绑定到', 'Bound to')}</th><th>{text('状态', 'Status')}</th><th>{text('过期时间', 'Expires')}</th><th>{text('创建时间', 'Created')}</th>{/if}
@@ -466,7 +486,7 @@
 			<th>{text('操作', 'Actions')}</th></tr></thead><tbody>
 			{#each records as record (recordId(record))}
 				<tr>
-					{#if mode === 'clients'}{@const config = clientConfig(record)}<td><strong>{displayValue(config.name)}</strong><small>{displayValue(config.client_id)}</small></td><td>{enumLabel('connection_type', config.connection_type)}</td><td>{enumLabel('auth_type', config.auth_type || 'none')}</td><td><span class:danger-badge={record.state === 'error'} class="badge">{enumLabel('mcp_state', config.disabled === true ? 'disabled' : record.state)}</span></td><td>{Array.isArray(record.tools) ? record.tools.length : 0}</td><td>{config.allow_on_all_virtual_keys === true ? text('全部虚拟密钥', 'All virtual keys') : `${Array.isArray(record.vk_configs) ? record.vk_configs.length : 0} ${text('个虚拟密钥', 'virtual keys')}`}</td><td><div class="actions"><button type="button" onclick={() => openDetail(record)}>{text('详情', 'Details')}</button><button type="button" onclick={() => openEditClient(record)}>{text('编辑', 'Edit')}</button><button type="button" disabled={busyId === clientId(record)} onclick={() => void clientAction(record, 'reconnect')}>{text('重连', 'Reconnect')}</button><button type="button" onclick={() => void clientAction(record, 'toggle')}>{config.disabled === true ? text('启用', 'Enable') : text('停用', 'Disable')}</button><button class="danger" type="button" onclick={() => void clientAction(record, 'delete')}>{text('删除', 'Delete')}</button></div></td>{/if}
+					{#if mode === 'clients'}{const config = $derived(clientConfig(record))}<td><strong>{displayValue(config.name)}</strong><small>{displayValue(config.client_id)}</small></td><td>{enumLabel('connection_type', config.connection_type)}</td><td>{enumLabel('auth_type', config.auth_type || 'none')}</td><td><span class={["badge", { "danger-badge": record.state === 'error' }]}>{enumLabel('mcp_state', config.disabled === true ? 'disabled' : record.state)}</span></td><td>{Array.isArray(record.tools) ? record.tools.length : 0}</td><td>{config.allow_on_all_virtual_keys === true ? text('全部虚拟密钥', 'All virtual keys') : `${Array.isArray(record.vk_configs) ? record.vk_configs.length : 0} ${text('个虚拟密钥', 'virtual keys')}`}</td><td><div class="actions"><button type="button" onclick={() => openDetail(record)}>{text('详情', 'Details')}</button><button type="button" onclick={() => openEditClient(record)}>{text('编辑', 'Edit')}</button><button type="button" disabled={busyId === clientId(record)} onclick={() => void clientAction(record, 'reconnect')}>{text('重连', 'Reconnect')}</button><button type="button" onclick={() => void clientAction(record, 'toggle')}>{config.disabled === true ? text('启用', 'Enable') : text('停用', 'Disable')}</button><button class="danger" type="button" onclick={() => void clientAction(record, 'delete')}>{text('删除', 'Delete')}</button></div></td>{/if}
 					{#if mode === 'library'}<td><strong>{displayValue(record.name)}</strong><small class="catalog-description">{catalogDescription(record)}</small></td><td>{catalogValue('category', record.category)}</td><td>{enumLabel('connection_type', record.connection_type)}</td><td>{enumLabel('auth_type', record.auth_type)}</td><td>{catalogTags(record.tags)}</td><td>{catalogValue('source', record.source)}</td><td><div class="actions"><button type="button" onclick={() => openDetail(record)}>{text('详情', 'Details')}</button><button class="primary" type="button" onclick={() => openInstall(record)}>{isLibraryInstalled(record) ? text('再次安装', 'Install again') : text('安装', 'Install')}</button><button class="danger" type="button" onclick={() => void libraryAction(record, 'delete')}>{text('移除', 'Remove')}</button></div></td>{/if}
 					{#if mode === 'sessions'}<td><strong>{displayValue(isJsonRecord(record.mcp_client) ? record.mcp_client.name || record.mcp_client.client_id : '—')}</strong></td><td>{record.kind === 'header' || record.auth_kind === 'headers' ? i18n.t('elygate.mcp.kind.header') : 'OAuth'} · {record.kind === 'flow' ? i18n.t('elygate.mcp.kind.flow') : record.kind === 'token' ? i18n.t('elygate.mcp.kind.token') : displayValue(record.kind)}</td><td>{record.auth_mode === 'user' ? displayValue(isJsonRecord(record.user) ? record.user.name || record.user.email || record.user_id : record.user_id) : record.auth_mode === 'vk' ? displayValue(isJsonRecord(record.virtual_key) ? record.virtual_key.name || record.virtual_key.id : '—') : displayValue(record.session_id)}</td><td><span class="badge">{i18n.t(`elygate.mcp.status.${record.status}` as 'elygate.mcp.status.active')}</span></td><td>{displayDate(record.expires_at)}</td><td>{displayDate(record.created_at)}</td><td><div class="actions"><button type="button" onclick={() => openDetail(record)}>{text('详情', 'Details')}</button>{#if record.kind === 'flow' || (record.status !== 'orphaned' && record.can_reauth === true)}<button class="primary" type="button" onclick={() => void sessionAction(record, 'reauth')}>{record.kind === 'header' ? text('编辑值', 'Edit values') : record.kind === 'flow' ? text('完成认证', 'Complete auth') : text('重新认证', 'Reauthenticate')}</button>{/if}<button class="danger" type="button" onclick={() => void sessionAction(record, 'revoke')}>{text('撤销', 'Revoke')}</button></div></td>{/if}
 					{#if mode === 'grants'}<td><strong>{displayValue(record.client_name || record.client_id)}</strong><small>{displayValue(record.client_id)}</small></td><td>{displayValue(record.bf_sub_display || record.bf_sub)} · {displayValue(record.bf_mode)}</td><td>{displayValue(record.scope)}</td><td>{displayDate(record.created_at)}</td><td>{displayDate(record.last_used_at || record.created_at)}</td><td><div class="actions"><button type="button" onclick={() => openDetail(record)}>{text('详情', 'Details')}</button><button class="danger" type="button" onclick={() => void revokeGrant(record)}>{text('撤销', 'Revoke')}</button></div></td>{/if}
@@ -479,9 +499,9 @@
 </section>
 
 {#if modal}
-	<div class="modal-backdrop" role="presentation" onclick={(event) => { if (event.target === event.currentTarget && !isSaving) modal = null; }}>
-		<div class="modal" role="dialog" aria-modal="true" aria-labelledby="mcp-modal-title">
-			<header><div><h2 id="mcp-modal-title">{modal === 'client' ? (editingClientId ? text('编辑 MCP 客户端', 'Edit MCP client') : text('新增 MCP 客户端', 'New MCP client')) : modal === 'library-create' ? text('发布 MCP 服务', 'Publish MCP server') : modal === 'library-install' ? text('安装 MCP 服务', 'Install MCP server') : modal === 'library-settings' ? text('MCP 目录设置', 'MCP Library Settings') : text('完整详情', 'Full details')}</h2>{#if selected && modal !== 'client' && modal !== 'library-settings'}<p>{displayValue(selected.name || clientConfig(selected).name || selected.client_name)}</p>{/if}</div><button type="button" aria-label={text('关闭', 'Close')} onclick={() => (modal = null)}>×</button></header>
+		<dialog class="modal" aria-labelledby="mcp-modal-title" {@attach showMcpModal} oncancel={(event) => { event.preventDefault(); if (!isSaving) modal = null; }}>
+			<header><div><h2 id="mcp-modal-title">{modal === 'client' ? (editingClientId ? text('编辑 MCP 客户端', 'Edit MCP client') : text('新增 MCP 客户端', 'New MCP client')) : modal === 'library-create' ? text('发布 MCP 服务', 'Publish MCP server') : modal === 'library-install' ? text('安装 MCP 服务', 'Install MCP server') : modal === 'library-settings' ? text('MCP 目录设置', 'MCP Library Settings') : text('完整详情', 'Full details')}</h2>{#if selected && modal !== 'client' && modal !== 'library-settings'}<p>{displayValue(selected.name || clientConfig(selected).name || selected.client_name)}</p>{/if}</div><button type="button" title={text('关闭', 'Close')} aria-label={text('关闭', 'Close')} disabled={isSaving} onclick={() => (modal = null)}><X size={18} aria-hidden="true" /></button></header>
+			{#if error}<div class="notice error" role="alert">{error}</div>{/if}
 			{#if modal === 'detail' && selected}<pre class="json-view">{prettyJson(selected, '{}')}</pre>{/if}
 			{#if modal === 'client'}
 				<div class="form-grid">
@@ -492,12 +512,29 @@
 					<label>{text('工具同步间隔（分钟）', 'Tool sync interval (minutes)')}<input type="number" min="0" bind:value={clientDraft.toolSyncMinutes} /></label>
 					<label>{text('工具超时（秒）', 'Tool timeout (seconds)')}<input type="number" min="0" bind:value={clientDraft.toolExecutionSeconds} /></label>
 					<label>{text('额外请求头白名单', 'Extra-header allowlist')}<input bind:value={clientDraft.allowedExtraHeaders} placeholder="x-tenant-id, x-trace-id" /></label>
+					<label>{text('最高协议版本', 'Maximum protocol version')}<select bind:value={clientDraft.maxProtocolVersion} disabled={isSaving}>{#each mcpMaxProtocolVersions as version (version)}<option value={version}>{version === '' ? text('使用全局设置', 'Use global setting') : version === 'auto' ? text('自动（最新支持版本）', 'Auto (newest supported)') : version}</option>{/each}</select></label>
 					<fieldset class="client-options span-2"><legend>{text('客户端选项', 'Client options')}</legend><div class="client-option-grid"><label class="check"><input type="checkbox" bind:checked={clientDraft.codeMode} />{text('代码模式', 'Code mode')}</label><label class="check"><input type="checkbox" bind:checked={clientDraft.ping} />{text('启用 Ping', 'Enable ping')}</label><label class="check"><input type="checkbox" bind:checked={clientDraft.disabled} />{text('停用客户端', 'Disable client')}</label><label class="check"><input type="checkbox" bind:checked={clientDraft.allVirtualKeys} />{text('全部虚拟密钥可用', 'Available to all virtual keys')}</label>{#if clientDraft.connectionType !== 'stdio'}<label class="check"><input type="checkbox" bind:checked={clientDraft.tlsSkipVerify} />{text('跳过 TLS 校验', 'Skip TLS verification')}</label>{/if}</div></fieldset>
 					{#if clientDraft.connectionType !== 'stdio'}<label class="span-2">{text('CA 证书 PEM', 'CA certificate PEM')}<textarea rows="3" bind:value={clientDraft.caCert}></textarea></label>{/if}
 					{#if clientDraft.authType === 'headers' || clientDraft.authType === 'per_user_headers'}<label class="span-2">{text('共享请求头 JSON', 'Shared headers JSON')}<textarea rows="5" bind:value={clientDraft.headersJson}></textarea></label>{/if}
 					{#if clientDraft.authType === 'per_user_headers'}<label class="span-2">{text('每用户必填请求头名称', 'Required per-user header names')}<input bind:value={clientDraft.perUserHeaderKeys} placeholder="X-Api-Key, X-Tenant" /></label>{#if !editingClientId}<label class="span-2">{text('验证用示例值 JSON', 'Sample values for verification')}<textarea rows="4" bind:value={clientDraft.userHeadersJson}></textarea></label>{/if}{/if}
 					{#if (clientDraft.authType === 'oauth' || clientDraft.authType === 'per_user_oauth')}<label>{text('OAuth Client ID', 'OAuth Client ID')}<input bind:value={clientDraft.oauthClientId} /></label><label>{text('OAuth Client Secret', 'OAuth Client Secret')}<input type="password" bind:value={clientDraft.oauthClientSecret} /></label>{#if !editingClientId}<label class="span-2">{text('授权地址（可自动发现）', 'Authorize URL (optional discovery)')}<input bind:value={clientDraft.authorizeUrl} /></label><label class="span-2">{text('Token 地址（可自动发现）', 'Token URL (optional discovery)')}<input bind:value={clientDraft.tokenUrl} /></label><label>{text('注册地址', 'Registration URL')}<input bind:value={clientDraft.registrationUrl} /></label><label>{text('Scopes', 'Scopes')}<input bind:value={clientDraft.scopes} /></label><label class="span-2">{text('OAuth Resource URI', 'OAuth Resource URI')}<input bind:value={clientDraft.resource} /></label>{/if}{/if}
 				</div>
+				<McpExposureField kind="prompts" locale={locale()} bind:mode={clientDraft.promptsExposure} bind:entries={clientDraft.promptsToExpose} disabled={isSaving} />
+				<McpExposureField kind="resources" locale={locale()} bind:mode={clientDraft.resourcesExposure} bind:entries={clientDraft.resourcesToExpose} disabled={isSaving} />
+				{#if selected}
+					<details class="discovery">
+						<summary>{text('最近发现的资源与提示词', 'Last discovered resources and prompts')}</summary>
+						{#each ['resources', 'resource_templates', 'prompts'] as discoveryKind (discoveryKind)}
+							{const discovered = $derived(recordList(selected, discoveryKind))}
+							<section>
+								<h3>{discoveryKind === 'resources' ? text('资源', 'Resources') : discoveryKind === 'resource_templates' ? text('资源模板', 'Resource templates') : text('提示词', 'Prompts')} <span>({discovered.length})</span></h3>
+								{#each discovered as entry}
+									<div class="discovered-entry"><strong>{displayValue(entry.name)}</strong><code>{discoveryKind === 'prompts' ? mcpOriginalPromptName(stringValue(entry.name), stringValue(clientConfig(selected).name)) : displayValue(entry.uri ?? entry.uriTemplate)}</code>{#if entry.description}<p>{displayValue(entry.description)}</p>{/if}</div>
+								{:else}<p>{text('暂无发现记录', 'No discovery records')}</p>{/each}
+							</section>
+						{/each}
+					</details>
+				{/if}
 				<details><summary>{text('高级字段 JSON', 'Advanced fields JSON')}</summary><p>{text('用于工具白名单、自动执行、定价和虚拟密钥分配。结构化字段会覆盖同名值。', 'Use for tool allowlists, auto-execution, pricing, and virtual-key assignments. Structured fields override matching keys.')}</p><textarea class="json-editor" rows="10" bind:value={clientDraft.advancedJson}></textarea></details>
 			{/if}
 			{#if modal === 'library-create'}
@@ -505,9 +542,8 @@
 			{/if}
 			{#if modal === 'library-install' && selected}<div class="form-grid"><label class="span-2">{text('客户端名称', 'Client name')}<input bind:value={installName} /></label><label class="span-2">{text('安装覆盖 JSON', 'Install overrides JSON')}<textarea class="json-editor" rows="14" bind:value={installOverrides}></textarea><small>{text('填写 OAuth 客户端、共享请求头、按用户验证值、TLS 或其他高级配置。', 'Provide OAuth client settings, shared headers, per-user verification values, TLS, or other advanced options.')}</small></label></div>{/if}
 			{#if modal === 'library-settings'}<div class="form-grid"><label class="span-2">{text('目录同步地址', 'Library sync URL')}<input bind:value={libraryUrl} placeholder="https://getbifrost.ai/mcp-library" /><small>{text(`留空使用 ${getAppName()} 默认目录。`, `Leave empty to use the default ${getAppName()} catalog.`)}</small></label><label>{text('同步周期（小时）', 'Sync interval (hours)')}<input type="number" min="1" max="8760" bind:value={librarySyncHours} /></label></div>{/if}
-			{#if modal !== 'detail'}<footer><button type="button" onclick={() => (modal = null)}>{text('取消', 'Cancel')}</button><button class="primary" type="button" disabled={isSaving} onclick={() => void (modal === 'client' ? saveClient() : modal === 'library-create' ? saveLibraryEntry() : modal === 'library-settings' ? saveLibrarySettings() : installLibraryEntry())}>{isSaving ? text('保存中…', 'Saving…') : modal === 'library-install' ? text('安装', 'Install') : text('保存', 'Save')}</button></footer>{/if}
-		</div>
-	</div>
+			{#if modal !== 'detail'}<footer><button type="button" disabled={isSaving} onclick={() => (modal = null)}>{text('取消', 'Cancel')}</button><button class="primary" type="button" disabled={isSaving} onclick={() => void (modal === 'client' ? saveClient() : modal === 'library-create' ? saveLibraryEntry() : modal === 'library-settings' ? saveLibrarySettings() : installLibraryEntry())}>{isSaving ? text('保存中…', 'Saving…') : modal === 'library-install' ? text('安装', 'Install') : text('保存', 'Save')}</button></footer>{/if}
+		</dialog>
 {/if}
 
 <style>
@@ -551,8 +587,8 @@
 	.server-card-head { align-items: start; display: flex; gap: .6rem; justify-content: space-between; }
 	.server-card footer { border-top: 1px solid var(--border); justify-content: space-between; padding-top: .75rem; }
 	.tag-row { display: flex; flex-wrap: wrap; gap: .3rem; }
-	.modal-backdrop { align-items: center; background: rgb(0 0 0 / .55); display: flex; inset: 0; justify-content: center; padding: 1rem; position: fixed; z-index: 100; }
-	.modal { background: var(--card); border: 1px solid var(--border); border-radius: 1rem; display: grid; gap: 1rem; max-height: 92vh; max-width: 900px; overflow: auto; padding: 1.15rem; width: 100%; }
+	.modal { background: var(--card); border: 1px solid var(--border); border-radius: 8px; color: var(--foreground); display: grid; gap: 1rem; margin: auto; max-height: 92dvh; max-width: 900px; min-width: 0; overflow: auto; padding: 1.15rem; width: calc(100% - 2rem); }
+	.modal::backdrop { background: rgb(0 0 0 / .55); }
 	.modal > header, .modal > footer { align-items: center; display: flex; gap: .7rem; justify-content: space-between; }
 	.modal h2 { margin: 0; }
 	.modal header p { color: var(--muted-foreground); margin: .3rem 0 0; }
@@ -569,5 +605,10 @@
 	details p, label small { color: var(--muted-foreground); font-size: .75rem; }
 	.json-editor, .json-view { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .75rem; line-height: 1.55; width: 100%; }
 	.json-view { background: var(--muted); border-radius: .65rem; margin: 0; max-height: 68vh; overflow: auto; padding: 1rem; white-space: pre-wrap; }
+	.discovery section { margin-top: .8rem; min-width: 0; }
+	.discovery h3 { font-size: .85rem; margin: .5rem 0; }
+	.discovery h3 span, .discovery p { color: var(--muted-foreground); }
+	.discovered-entry { border-bottom: 1px solid var(--border); display: grid; font-size: .8rem; gap: .3rem; min-width: 0; overflow-wrap: anywhere; padding: .6rem 0; }
+	.discovered-entry p { margin: 0; }
 	@media (max-width: 760px) { .page-shell { padding: 1rem; } .page-heading { flex-direction: column; } .heading-actions { width: 100%; } .form-grid, .client-option-grid { grid-template-columns: 1fr; } .span-2 { grid-column: auto; } .pagination { align-items: stretch; flex-direction: column; gap: .6rem; } }
 </style>

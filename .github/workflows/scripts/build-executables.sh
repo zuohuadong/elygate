@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+source "$(dirname "$0")/semver.sh"
 set -euo pipefail
 
 # Cross-compile Go binaries for multiple platforms
@@ -13,7 +14,11 @@ if [[ -z "${1:-}" ]]; then
   echo "Usage: $0 <version> [platforms]" >&2
   exit 1
 fi
-VERSION="$1"
+VERSION="${1#v}"
+if ! is_semver "$VERSION"; then
+  echo "❌ Invalid version: $1 (strict SemVer 2.0.0 without build metadata)" >&2
+  exit 1
+fi
 PLATFORM_FILTER="${2:-}"
 
 echo "🔨 Building Go executables with version: $VERSION"
@@ -117,6 +122,10 @@ for platform in "${platforms[@]}"; do
       go build -trimpath -ldflags "-s -w -buildid= -X main.Version=v${VERSION}" \
       -o "$PROJECT_ROOT/dist/$PLATFORM_DIR/$GOARCH/$output_name" .
   fi
+
+  # Generate SHA-256 checksum for the binary
+  (cd "$PROJECT_ROOT/dist/$PLATFORM_DIR/$GOARCH" && shasum -a 256 "$output_name" > "$output_name.sha256")
+  echo "  → checksum: $(cat "$PROJECT_ROOT/dist/$PLATFORM_DIR/$GOARCH/$output_name.sha256")"
 
   # Change back to project root
   cd "$PROJECT_ROOT"

@@ -2,17 +2,21 @@ name: Snyk checks
 
 on:
   push:
-    branches: [main, master, "**/*"]
+    branches: [main, master]
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
-  security-events: write
 
 jobs:
   snyk-open-source:
     name: Snyk Open Source (deps)
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      security-events: write # upload-sarif
     steps:
       - name: Harden Runner
         uses: step-security/harden-runner@fe104658747b27e96e4f7e80cd0a94068e53901d # v2.16.1
@@ -44,10 +48,15 @@ jobs:
       - name: Setup Node (for UI)
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: "25"
+          node-version-file: ".nvmrc"
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: .bun-version
 
       - name: Install uv
-        uses: step-security/setup-uv@ccf0a26ce9117d9e99292b0ce953ea5d9ffe778e # v7.3.0
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           version: "0.11.0"
           python-version: "3.11"
@@ -59,7 +68,17 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
         with:
-          go-version: "1.27.0"
+          go-version: "1.27.4"
+          cache-dependency-path: |
+            cli/go.sum
+            cmd/e2eseed/go.sum
+            core/go.sum
+            framework/go.sum
+            plugins/*/go.sum
+            tests/cmd/e2eseed/go.sum
+            tests/cmd/seed/go.sum
+            tests/cmd/seedvks/go.sum
+            transports/go.sum
 
       - name: Setup Go workspace
         run: make setup-workspace
@@ -75,7 +94,7 @@ jobs:
       - name: Snyk test (all projects)
         env:
           SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
-        run: snyk test --all-projects --detection-depth=4 --exclude=examples,tests --sarif-file-output=snyk.sarif || true
+        run: snyk test --all-projects --detection-depth=4 --exclude=examples,tests --sarif-file-output=snyk.sarif
 
       - name: Upload SARIF
         if: always() && hashFiles('snyk.sarif') != ''
@@ -86,6 +105,10 @@ jobs:
   snyk-code:
     name: Snyk Code (SAST)
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      security-events: write # upload-sarif
     steps:
       - name: Harden Runner
         uses: step-security/harden-runner@fe104658747b27e96e4f7e80cd0a94068e53901d # v2.16.1
@@ -108,6 +131,7 @@ jobs:
             registry.npmjs.org:443
             release-assets.githubusercontent.com:443
             releases.astral.sh:443
+            static.snyk.io:443
             storage.googleapis.com:443
             sum.golang.org:443
 
@@ -117,10 +141,15 @@ jobs:
       - name: Setup Node (for UI)
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: "25"
+          node-version-file: ".nvmrc"
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: .bun-version
 
       - name: Install uv
-        uses: step-security/setup-uv@ccf0a26ce9117d9e99292b0ce953ea5d9ffe778e # v7.3.0
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           version: "0.11.0"
           python-version: "3.11"
@@ -132,7 +161,17 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
         with:
-          go-version: "1.27.0"
+          go-version: "1.27.4"
+          cache-dependency-path: |
+            cli/go.sum
+            cmd/e2eseed/go.sum
+            core/go.sum
+            framework/go.sum
+            plugins/*/go.sum
+            tests/cmd/e2eseed/go.sum
+            tests/cmd/seed/go.sum
+            tests/cmd/seedvks/go.sum
+            transports/go.sum
 
       - name: Setup Go workspace
         run: make setup-workspace
@@ -148,7 +187,7 @@ jobs:
       - name: Snyk Code test
         env:
           SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
-        run: snyk code test --sarif-file-output=snyk-code.sarif || true
+        run: snyk code test --sarif-file-output=snyk-code.sarif
 
       - name: Upload SARIF
         if: always() && hashFiles('snyk-code.sarif') != ''

@@ -48,13 +48,13 @@ func TestBuildMCPClientFilterDataReturnsEmptyArrays(t *testing.T) {
 }
 
 func TestMCPClientFilterDataFallbackKeepsThirdPartyStoresCompatible(t *testing.T) {
-	config := &schemas.MCPConfig{ClientConfigs: []*schemas.MCPClientConfig{
+	clients := []*schemas.MCPClientConfig{
 		{ID: "zeta", ConnectionType: schemas.MCPConnectionTypeSSE, AuthType: schemas.MCPAuthTypeHeaders},
 		{ID: "alpha", ConnectionType: schemas.MCPConnectionTypeHTTP, AuthType: schemas.MCPAuthTypeNone},
 		{ID: "alpha", ConnectionType: schemas.MCPConnectionTypeHTTP, AuthType: schemas.MCPAuthTypeNone},
-	}}
+	}
 
-	got := mcpClientFilterDataFromConfig(config)
+	got := mcpClientFilterDataFromConfigs(clients)
 
 	require.Equal(t, []string{"alpha", "zeta"}, got.ClientIDs)
 	require.Equal(t, []string{"http", "sse"}, got.ConnectionTypes)

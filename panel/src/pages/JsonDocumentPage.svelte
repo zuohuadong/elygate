@@ -3,6 +3,7 @@
 	import { onMount } from 'svelte';
 	import { useTranslation } from '@svadmin/core/i18n';
 	import { displayError, parseJsonObject, prettyJson } from '../lib/forms';
+	import { confirmAction } from '../lib/confirm.svelte';
 	import { requestJson, type JsonRecord } from '../lib/api';
 
 	interface Props { resourceName: string; }
@@ -82,7 +83,7 @@
 	}
 
 	async function reset(): Promise<void> {
-		if (!config.resetPath || !window.confirm(i18n.t('elygate.confirmAction'))) return;
+		if (!config.resetPath || !(await confirmAction({ message: i18n.t('elygate.confirmAction'), variant: 'warning' }))) return;
 		isSaving = true;
 		error = '';
 		try {

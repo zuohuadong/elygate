@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+source "$(dirname "$0")/semver.sh"
 
 # Release bifrost CLI component
 # Usage: ./release-cli.sh <version>
@@ -11,6 +12,8 @@ else
   SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd -P)"
 fi
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd -P)"
+source "$SCRIPT_DIR/release-state.sh"
+source "$SCRIPT_DIR/release-artifacts.sh"
 
 # Validate input argument
 if [ "${1:-}" = "" ]; then
@@ -18,7 +21,16 @@ if [ "${1:-}" = "" ]; then
   exit 1
 fi
 
-VERSION="$1"
+VERSION="${1#v}"
+if ! is_semver "$VERSION"; then
+  echo "❌ Invalid CLI version: $1 (strict SemVer 2.0.0 without build metadata)" >&2
+  exit 1
+fi
+if [[ "$VERSION" == *-* ]]; then
+  LATEST_FLAG="--latest=false"
+else
+  LATEST_FLAG="--latest"
+fi
 TAG_NAME="cli/v${VERSION}"
 
 echo "🚀 Releasing bifrost CLI v$VERSION..."
@@ -81,15 +93,80 @@ if [ -z "${GH_TOKEN:-}" ] && [ -z "${GITHUB_TOKEN:-}" ]; then
   exit 1
 fi
 
+# Fail before any external write when the version tag belongs to another commit.
+if git rev-parse -q --verify "refs/tags/$TAG_NAME" >/dev/null; then
+  if [ "$(git rev-list -n 1 "$TAG_NAME")" != "$(git rev-parse HEAD)" ]; then
+    echo "❌ Tag $TAG_NAME already exists at a different commit"
+    exit 1
+  fi
+fi
+
+# Configure R2 before reading release state so an existing release is verified
+# against its published artifacts, not just the GitHub API.
+bash "$SCRIPT_DIR/configure-r2.sh"
+
+verify_r2_artifacts() {
+  local listing
+  listing=$(aws s3 ls --recursive "s3://$R2_BUCKET/bifrost-cli/v${VERSION}/" \
+    --endpoint-url "$(printf '%s' "$R2_ENDPOINT" | tr -d '[:space:]')" \
+    --profile "${R2_AWS_PROFILE:-R2}")
+  if [ -z "$listing" ]; then
+    echo "❌ No released artifacts at s3://$R2_BUCKET/bifrost-cli/v${VERSION}/"
+    return 1
+  fi
+  require_platform_listing "$listing" bifrost "${CLI_PLATFORMS[@]}"
+  require_remote_platform_digest "$(printf '%s' "$R2_ENDPOINT" | tr -d '[:space:]')" "$R2_BUCKET" "bifrost-cli" "$VERSION" bifrost "${CLI_PLATFORMS[@]}"
+  local platform name local_sha remote_sha
+  for platform in "${CLI_PLATFORMS[@]}"; do
+    name="bifrost"
+    [[ "$platform" == windows/* ]] && name+='.exe'
+    local_sha=$(sha256_file "./dist/$platform/$name")
+    remote_sha=$(aws s3 cp "s3://$R2_BUCKET/bifrost-cli/v${VERSION}/$platform/$name" - \
+      --endpoint-url "$(printf '%s' "$R2_ENDPOINT" | tr -d '[:space:]')" \
+      --profile "${R2_AWS_PROFILE:-R2}" | sha256_stdin)
+    if [ "$local_sha" != "$remote_sha" ]; then
+      echo "❌ Remote artifact digest mismatch for $platform/$name"
+      return 1
+    fi
+  done
+}
+
+if release_check "$TAG_NAME"; then
+  if ! git rev-parse -q --verify "refs/tags/$TAG_NAME" >/dev/null \
+     || [ "$(git rev-list -n 1 "$TAG_NAME")" != "$(git rev-parse HEAD)" ]; then
+    echo "❌ Release $TAG_NAME exists but its tag is missing or not at HEAD"
+    exit 1
+  fi
+  if ! verify_r2_artifacts; then
+    echo "🔁 Versioned R2 prefix is incomplete; repairing from this build"
+    SKIP_LATEST_UPLOAD=true bash "$SCRIPT_DIR/upload-cli-to-r2.sh" "$TAG_NAME"
+    verify_r2_artifacts
+  fi
+  release_promote_draft "$TAG_NAME" ${LATEST_FLAG}
+  if [[ "$VERSION" != *-* ]]; then
+    bash "$SCRIPT_DIR/publish-cli-latest.sh" "bifrost-cli" "$VERSION" "bifrost"
+  fi
+  echo "ℹ️ Release $TAG_NAME and its R2 artifacts already exist. Nothing to do."
+  exit 0
+else
+  status=$?
+  if [ "$status" -ne 1 ]; then
+    exit 1
+  fi
+fi
+
 # --- Publish steps (all checks passed) ---
 
-# Configure and upload to R2
 echo "📤 Uploading binaries..."
-bash "$SCRIPT_DIR/configure-r2.sh"
-bash "$SCRIPT_DIR/upload-cli-to-r2.sh" "$TAG_NAME"
+SKIP_LATEST_UPLOAD=true bash "$SCRIPT_DIR/upload-cli-to-r2.sh" "$TAG_NAME"
+verify_r2_artifacts
 
 # Create and push tag
 if git rev-parse -q --verify "refs/tags/$TAG_NAME" >/dev/null; then
+  if [ "$(git rev-list -n 1 "$TAG_NAME")" != "$(git rev-parse HEAD)" ]; then
+    echo "❌ Tag $TAG_NAME already exists at a different commit"
+    exit 1
+  fi
   echo "ℹ️ Tag $TAG_NAME already exists. Reusing it."
 else
   echo "🏷️ Creating tag: $TAG_NAME"
@@ -104,6 +181,9 @@ TITLE="Bifrost CLI v$VERSION"
 PRERELEASE_FLAG=""
 if [[ "$VERSION" == *-* ]]; then
   PRERELEASE_FLAG="--prerelease"
+  LATEST_FLAG="--latest=false"
+else
+  LATEST_FLAG="--latest"
 fi
 
 BODY="## Bifrost CLI Release v$VERSION
@@ -120,16 +200,16 @@ npx @maximhq/bifrost --cli-version v$VERSION
 ---
 _This release was automatically created._"
 
-if gh release view "$TAG_NAME" >/dev/null 2>&1; then
-  echo "ℹ️ GitHub release $TAG_NAME already exists. Skipping."
-else
-  echo "🎉 Creating GitHub release for $TITLE..."
-  gh release create "$TAG_NAME" \
-    --title "$TITLE" \
-    --notes "$BODY" \
-    ${PRERELEASE_FLAG}
-fi
+echo "🎉 Creating GitHub release for $TITLE..."
+gh release create "$TAG_NAME" \
+  --title "$TITLE" \
+  --notes "$BODY" \
+  ${PRERELEASE_FLAG} ${LATEST_FLAG}
 
+
+if [[ "$VERSION" != *-* ]]; then
+  bash "$SCRIPT_DIR/publish-cli-latest.sh" "bifrost-cli" "$VERSION" "bifrost"
+fi
 echo "✅ Bifrost CLI released successfully"
 
 # Print summary

@@ -1,4 +1,4 @@
-import { CheckIcon, ChevronDown, PlusIcon, XIcon } from "lucide-react";
+import { CheckIcon, ChevronDown, PlusIcon, Search, XIcon } from "lucide-react";
 import React, { KeyboardEventHandler, useCallback, useEffect, useRef, useState } from "react";
 import {
 	ClearIndicatorProps,
@@ -25,7 +25,6 @@ import {
 } from "react-select";
 import AsyncCreatableSelect from "react-select/async-creatable";
 import { useDebouncedFunction } from "../../hooks/useDebounce";
-import { Icons } from "./icons";
 import { Label } from "./label";
 import {
 	createOption,
@@ -190,6 +189,8 @@ interface AsyncMultiSelectProps<T> {
 	onMenuOpen?: () => void;
 	/** called when the menu closes */
 	onMenuClose?: () => void;
+	/** called when the option list is scrolled to the bottom — load the next page */
+	onMenuScrollToBottom?: () => void;
 	onKeyDown?: KeyboardEventHandler;
 
 	/** custom no options message */
@@ -201,6 +202,10 @@ interface AsyncMultiSelectProps<T> {
 	inputId?: string;
 	/** id of element that labels this control (accessibility) */
 	ariaLabelledBy?: string;
+	/** id of the element describing this control, e.g. a form error message (accessibility) */
+	ariaDescribedBy?: string;
+	/** marks the control invalid for assistive tech (accessibility) */
+	ariaInvalid?: boolean;
 	/** test selector for the container element */
 	"data-testid"?: string;
 	views?: {
@@ -413,6 +418,7 @@ export function AsyncMultiSelect<T>(props: AsyncMultiSelectProps<T>) {
 					menuOpenRef.current = false;
 					props.onMenuClose?.();
 				}}
+				onMenuScrollToBottom={props.onMenuScrollToBottom}
 				menuIsOpen={props.menuIsOpen}
 				noOptionsMessage={
 					props.noOptionsMessage
@@ -490,6 +496,8 @@ export function AsyncMultiSelect<T>(props: AsyncMultiSelectProps<T>) {
 				}}
 				inputId={props.inputId}
 				aria-labelledby={props.ariaLabelledBy}
+				aria-invalid={props.ariaInvalid}
+				aria-errormessage={props.ariaInvalid ? props.ariaDescribedBy : undefined}
 				data-testid={props["data-testid"]}
 				{...customOptionProps}
 				{...customDropdownIndicatorProps}
@@ -734,7 +742,7 @@ function CustomPlaceholder<T>(props: PlaceholderProps<Option<T>> & { selectProps
 
 	return (
 		<PlaceholderWrapper {...props} className="text-content-disabled flex flex-row items-center">
-			{props.selectProps.hideSearchIcon !== true && <Icons.search className="mr-2 h-3.5 w-3.5" strokeWidth={1.5} />}{" "}
+			{props.selectProps.hideSearchIcon !== true && <Search className="mr-2 h-3.5 w-3.5" strokeWidth={1.5} />}{" "}
 			{props.selectProps.placeholder}
 		</PlaceholderWrapper>
 	);

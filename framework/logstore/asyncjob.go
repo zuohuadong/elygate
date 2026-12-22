@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bytedance/sonic"
@@ -18,7 +20,17 @@ import (
 const (
 	// DefaultAsyncJobResultTTL is the default TTL for async job results in seconds (1 hour).
 	DefaultAsyncJobResultTTL = 3600
+	// MaxAsyncJobResultTTL is the longest result TTL, in seconds, a request can
+	// ask for through the result TTL header (30 days). A deployment whose
+	// configured default is longer keeps that default as its ceiling.
+	MaxAsyncJobResultTTL = 30 * 24 * 60 * 60
 )
+
+// ErrVirtualKeyAccessDenied marks an async submission rejected before a job
+// record is created because the caller's virtual key is not currently active.
+// The HTTP transport maps it to a stable authentication response without
+// exposing checker or storage details.
+var ErrVirtualKeyAccessDenied = errors.New("virtual key access denied")
 
 const (
 	asyncJobCleanupInterval      = 1 * time.Minute
@@ -32,9 +44,12 @@ const (
 // It returns the response and an optional BifrostError.
 type AsyncOperation func(ctx *schemas.BifrostContext) (any, *schemas.BifrostError)
 
-// GovernanceStore is an interface that provides access to the governance store.
+// GovernanceStore resolves the virtual key a request presented, so a job is tied to the key that
+// submitted it.
 type GovernanceStore interface {
-	GetVirtualKey(ctx context.Context, vkValue string) (*configstoreTables.TableVirtualKey, bool)
+	// VirtualKeyID returns the ID of the loaded key whose value, or previous value during a
+	// rotation's grace period, is value; false when no loaded key has it.
+	VirtualKeyID(ctx context.Context, value string) (string, bool)
 }
 
 type VirtualKeyAccessChecker interface {
@@ -62,10 +77,46 @@ type AsyncJobExecutor struct {
 	webhookManager    WebhookManager
 	logger            schemas.Logger
 	accessChecker     VirtualKeyAccessChecker
+	// admission, when set, decides whether a submit may create a job at all.
+	admission atomic.Pointer[AsyncJobAdmission]
 }
 
 func (e *AsyncJobExecutor) SetVirtualKeyAccessChecker(checker VirtualKeyAccessChecker) {
 	e.accessChecker = checker
+}
+
+// AsyncJobAdmission decides whether a submit may create a job. It runs before
+// anything is written or resolved for the request, and a non-nil error refuses
+// the submit. The executor cannot answer this itself: whether a deployment
+// requires a credential on inference is transport configuration.
+type AsyncJobAdmission func(ctx *schemas.BifrostContext) error
+
+// SetAdmission installs the admission check SubmitJob runs first. A job
+// executes in the background after the submit call has returned 202, so the
+// request pipeline's own refusal (a missing credential, for one) would
+// otherwise arrive only after the job row exists and its webhook endpoint has
+// been resolved. Passing nil removes the check.
+func (e *AsyncJobExecutor) SetAdmission(admission AsyncJobAdmission) {
+	if admission == nil {
+		e.admission.Store(nil)
+		return
+	}
+	e.admission.Store(&admission)
+}
+
+// ResolveAsyncJobResultTTL turns the result TTL header value into the TTL, in
+// seconds, a job is stored with. An absent, malformed or negative value yields
+// defaultTTL. A value above the ceiling is clamped to it; the ceiling is
+// MaxAsyncJobResultTTL, or defaultTTL when the deployment configured a longer one.
+func ResolveAsyncJobResultTTL(requested string, defaultTTL int) int {
+	if requested == "" {
+		return defaultTTL
+	}
+	ttl, err := strconv.Atoi(requested)
+	if err != nil || ttl < 0 {
+		return defaultTTL
+	}
+	return min(ttl, max(MaxAsyncJobResultTTL, defaultTTL))
 }
 
 // NewAsyncJobExecutor creates a new AsyncJobExecutor. A nil webhookDispatcher
@@ -94,11 +145,11 @@ func (e *AsyncJobExecutor) RetrieveJob(ctx context.Context, jobID string, vkValu
 		if vkValue == nil {
 			return nil, fmt.Errorf("virtual key is required")
 		}
-		vk, ok := e.governanceStore.GetVirtualKey(ctx, *vkValue)
+		vkID, ok := e.governanceStore.VirtualKeyID(ctx, *vkValue)
 		if !ok {
 			return nil, fmt.Errorf("virtual key not found")
 		}
-		if *job.VirtualKeyID != vk.ID {
+		if *job.VirtualKeyID != vkID {
 			return nil, fmt.Errorf("virtual key mismatch")
 		}
 		if e.accessChecker != nil {
@@ -115,6 +166,11 @@ func (e *AsyncJobExecutor) RetrieveJob(ctx context.Context, jobID string, vkValu
 
 // SubmitJob creates a pending job, starts background execution, and returns the job record.
 func (e *AsyncJobExecutor) SubmitJob(bifrostCtx *schemas.BifrostContext, resultTTL int, operation AsyncOperation, operationType schemas.RequestType) (*AsyncJob, error) {
+	if admission := e.admission.Load(); admission != nil {
+		if err := (*admission)(bifrostCtx); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrAsyncJobNotAdmitted, err)
+		}
+	}
 	if resultTTL <= 0 {
 		resultTTL = DefaultAsyncJobResultTTL
 	}
@@ -123,11 +179,16 @@ func (e *AsyncJobExecutor) SubmitJob(bifrostCtx *schemas.BifrostContext, resultT
 
 	var virtualKeyID *string
 	if virtualKeyValue != nil {
-		vk, ok := e.governanceStore.GetVirtualKey(bifrostCtx, *virtualKeyValue)
+		vkID, ok := e.governanceStore.VirtualKeyID(bifrostCtx, *virtualKeyValue)
 		if !ok {
 			return nil, fmt.Errorf("virtual key not found")
 		}
-		virtualKeyID = &vk.ID
+		virtualKeyID = &vkID
+		if e.accessChecker != nil {
+			if err := e.accessChecker.CheckVirtualKeyAccess(bifrostCtx, *virtualKeyID); err != nil {
+				return nil, ErrVirtualKeyAccessDenied
+			}
+		}
 	}
 
 	endpoint, err := e.getWebhookEndpointIfPresent(bifrostCtx)
@@ -163,21 +224,32 @@ func (e *AsyncJobExecutor) SubmitJob(bifrostCtx *schemas.BifrostContext, resultT
 	}
 
 	var contextValues map[any]any
+	var g schemas.Grant
 	if bifrostCtx != nil {
 		contextValues = bifrostCtx.GetUserValues()
+		g = bifrostCtx.Grant()
 	}
-	go e.executeJob(job, operation, contextValues)
+	go e.executeJob(job, operation, contextValues, g)
 
 	return job, nil
 }
 
 // executeJob runs the operation in the background and updates the job record.
-func (e *AsyncJobExecutor) executeJob(job *AsyncJob, operation AsyncOperation, contextValues map[any]any) {
+func (e *AsyncJobExecutor) executeJob(job *AsyncJob, operation AsyncOperation, contextValues map[any]any, g schemas.Grant) {
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 
 	// Restore original request context values (virtual key, tracing headers, etc.)
 	for k, v := range contextValues {
 		ctx.SetValue(k, v)
+	}
+
+	// The job is the submit call's request, run later: it carries that request's grant, not a
+	// copy, the same way a realtime turn carries its session's grant (see
+	// newRealtimeTurnContext). GetUserValues above does not include it — Grant is held on its own
+	// field, not the user-values map — so without this, governance sees a context nobody settled
+	// an identity on and refuses it outright.
+	if g != nil {
+		ctx.SetGrant(g)
 	}
 
 	// Clear trace context inherited from the original HTTP request.
@@ -267,7 +339,7 @@ func (e *AsyncJobExecutor) executeJob(job *AsyncJob, operation AsyncOperation, c
 		return
 	}
 
-	respJSON, err := sonic.Marshal(resp)
+	respJSON, err := marshalAsyncResponse(resp)
 	if err != nil {
 		e.logger.Warn("failed to marshal result: %v", err)
 		markFailed(fmt.Sprintf("failed to serialize result: %v", err))
@@ -446,4 +518,17 @@ func getVirtualKeyFromContext(ctx *schemas.BifrostContext) *string {
 		return nil
 	}
 	return &vkValue
+}
+
+// marshalAsyncResponse preserves completion counts before the job leaves memory.
+// Encoding stays sonic.Marshal as before the fix; only Chat/Text with an explicit
+// zero are wrapped.
+func marshalAsyncResponse(resp any) ([]byte, error) {
+	switch result := resp.(type) {
+	case *schemas.BifrostChatResponse:
+		resp = result.WithPreservedUsage()
+	case *schemas.BifrostTextCompletionResponse:
+		resp = result.WithPreservedUsage()
+	}
+	return sonic.Marshal(resp)
 }

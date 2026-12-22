@@ -36,8 +36,36 @@ print_banner() {
 # Set explicit chart directory (parent of scripts directory)
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CHART_DIR="$SCRIPT_DIR/.."
+# Examples and the chart itself require an explicit tag; validation uses a
+# neutral default so both the default values and every example render offline.
+IMAGE_TAG="${IMAGE_TAG:-v2.5.1}"
 
 print_banner
+
+if [ "$IMAGE_TAG" = "latest" ]; then
+    print_error "IMAGE_TAG must pin a concrete version, not latest"
+    exit 1
+fi
+
+# Examples must pin an immutable image tag: "latest" makes an example
+# non-reproducible and can silently change which image a user deploys.
+for config in "$CHART_DIR"/values-examples/*.yaml; do
+    tag=$(awk '/^image:/{in_image=1; next} in_image && /^[^[:space:]]/{in_image=0} in_image && /^[[:space:]]+tag:/{gsub(/[" ]/, "", $2); print $2; exit}' "$config")
+    if [ -z "$tag" ] || [ "$tag" = "latest" ]; then
+        print_error "  $(basename "$config"): image.tag must pin a concrete version"
+        exit 1
+    fi
+done
+
+DOCS_DIR="$CHART_DIR/../../docs"
+TERRAFORM_DIR="$CHART_DIR/../../terraform"
+for tree in "$DOCS_DIR" "$TERRAFORM_DIR"; do
+    [ -d "$tree" ] || continue
+    if grep -rqE 'bifrost:latest|image_tag[[:space:]]*=[[:space:]]*["'\'']latest["'\'']|IMAGE_TAG.*`latest`' "$tree"; then
+        print_error "Deployment docs and Terraform examples must pin an immutable Bifrost image"
+        exit 1
+    fi
+done
 
 # Check if Helm is installed
 print_info "Checking Helm installation..."
@@ -49,7 +77,7 @@ print_success "Helm is installed"
 
 # Lint the chart
 print_info "Linting Helm chart..."
-if helm lint "$CHART_DIR"; then
+if helm lint "$CHART_DIR" --set image.tag="$IMAGE_TAG"; then
     print_success "Chart linting passed"
 else
     print_error "Chart linting failed"
@@ -58,7 +86,7 @@ fi
 
 # Template the chart with default values
 print_info "Templating chart with default values..."
-if helm template test-release "$CHART_DIR" > /dev/null; then
+if helm template test-release "$CHART_DIR" --set image.tag="$IMAGE_TAG" > /dev/null; then
     print_success "Default values template successful"
 else
     print_error "Default values template failed"
@@ -70,7 +98,7 @@ print_info "Testing example configurations..."
 for config in "$CHART_DIR"/values-examples/*.yaml; do
     config_name=$(basename "$config")
     print_info "  Testing $config_name..."
-    if helm template test-release "$CHART_DIR" -f "$config" > /dev/null; then
+    if helm template test-release "$CHART_DIR" -f "$config" --set image.tag="$IMAGE_TAG" > /dev/null; then
         print_success "  $config_name: OK"
     else
         print_error "  $config_name: FAILED"
@@ -80,7 +108,7 @@ done
 
 # Dry run install
 print_info "Performing dry-run installation..."
-if helm install test-release "$CHART_DIR" --dry-run --debug > /dev/null 2>&1; then
+if helm install test-release "$CHART_DIR" --set image.tag="$IMAGE_TAG" --dry-run --debug > /dev/null 2>&1; then
     print_success "Dry-run installation successful"
 else
     print_error "Dry-run installation failed"

@@ -11,12 +11,114 @@ import { Button } from "@/components/ui/button";
 import { ComboboxSelect, type ComboboxSelectOption } from "@/components/ui/combobox";
 import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table";
 import { DEFAULT_PAGE_SIZE_OPTIONS, useTablePageSizePreference } from "@/lib/hooks/useTablePageSizePreference";
+import { getLocale } from "@/lib/i18n";
 import type { DisplayLogEntry, LogEntry, Pagination } from "@/lib/types/logs";
 import { cn } from "@/lib/utils";
-import type { ColumnOrderState, ColumnPinningState, TableMeta, VisibilityState } from "@tanstack/react-table";
+import type { ColumnOrderState, ColumnPinningState, Row, TableMeta, VisibilityState } from "@tanstack/react-table";
 import { ColumnDef, flexRender, getCoreRowModel, SortingState, useReactTable } from "@tanstack/react-table";
 import { ChevronLeft, ChevronRight, Loader2, RefreshCw } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
+
+// Fixed content height for every body cell: 32px here plus the cell's py-1.5
+// makes every body row exactly 44px, whatever it holds. It is a single-column
+// grid rather than a flex row so cells lay out horizontally exactly as they did
+// when they were direct children of the cell — the column track is
+// minmax(0,1fr), so truncation still kicks in at the same width.
+const ROW_CONTENT_HEIGHT = "h-[32px]";
+
+interface LogsTableRowProps {
+	row: Row<LogEntry>;
+	log: LogEntry;
+	columns: ColumnDef<LogEntry>[];
+	columnOrder: ColumnOrderState;
+	columnVisibility: VisibilityState;
+	columnPinning: ColumnPinningState;
+	pinOffsets: Map<string, number>;
+	lastLeftPinId: string | undefined;
+	firstRightPinId: string | undefined;
+	tableMeta: TableMeta<LogEntry> | undefined;
+	onCellClick: (log: LogEntry, columnId: string) => void;
+}
+
+function areLogsRowPropsEqual(prev: LogsTableRowProps, next: LogsTableRowProps): boolean {
+	return (
+		prev.log === next.log &&
+		prev.columns === next.columns &&
+		prev.columnOrder === next.columnOrder &&
+		prev.columnVisibility === next.columnVisibility &&
+		prev.columnPinning === next.columnPinning &&
+		prev.pinOffsets === next.pinOffsets &&
+		prev.lastLeftPinId === next.lastLeftPinId &&
+		prev.firstRightPinId === next.firstRightPinId &&
+		prev.tableMeta === next.tableMeta &&
+		prev.onCellClick === next.onCellClick
+	);
+}
+
+const LogsTableRow = memo(function LogsTableRow({ row, log, pinOffsets, lastLeftPinId, firstRightPinId, onCellClick }: LogsTableRowProps) {
+	const display = log as DisplayLogEntry;
+	return (
+		<TableRow className={cn("hover:bg-muted/50 group/table-row min-h-[40px] cursor-pointer", display.__chainChild && "bg-muted/30")}>
+			{row.getVisibleCells().map((cell, cellIndex) => {
+				const pinned = cell.column.getIsPinned();
+				const size = cell.column.getSize();
+				// The nesting marker on a child row is an inset shadow on the
+				// leading cell rather than a border on the row: a real border
+				// takes width from the first cell and shifts the whole row's
+				// content sideways as it expands. Session members are blue and
+				// chain rows grey, so the kind reads even with the expand
+				// column scrolled away; a chain under a session member is wider.
+				const nestingMarker =
+					display.__chainChild && cellIndex === 0
+						? display.__rowKind === "session-member"
+							? "shadow-[inset_2px_0_0_0_#93c5fd] dark:shadow-[inset_2px_0_0_0_#1d4ed8]"
+							: display.__depth === 2
+								? "shadow-[inset_4px_0_0_0_#a1a1aa] dark:shadow-[inset_4px_0_0_0_#71717a]"
+								: "shadow-[inset_2px_0_0_0_#d4d4d8] dark:shadow-[inset_2px_0_0_0_#52525b]"
+						: undefined;
+				return (
+					<TableCell
+						onClick={() => onCellClick(log, cell.column.id)}
+						key={cell.id}
+						style={{
+							width: size,
+							minWidth: size,
+							maxWidth: size,
+							...buildPinStyle(cell.column, pinOffsets),
+						}}
+						className={cn(
+							"py-1.5 align-middle",
+							// The expander's control fills its cell and lays out its own
+							// padding, and the tree lines it draws are positioned against
+							// the cell's full height so they meet across rows.
+							cell.column.id === "expand" ? "relative px-0 py-0" : undefined,
+							pinned && "bg-card",
+							cell.column.id === lastLeftPinId && PIN_SHADOW_LEFT,
+							cell.column.id === firstRightPinId && PIN_SHADOW_RIGHT,
+							"group-hover/table-row:bg-[#f7f7f7] dark:group-hover/table-row:bg-[#232327]",
+							nestingMarker,
+						)}
+					>
+						{/* The status bar draws itself against the cell box and
+						    deliberately overflows the cell's padding, so it keeps
+						    rendering unwrapped. Everything else goes in a
+						    fixed-height box, so a row is the same height whatever
+						    it holds and expanding a group never pushes the table
+						    around. */}
+						{cell.column.id === "status" ? (
+							flexRender(cell.column.columnDef.cell, cell.getContext())
+						) : (
+							<div className={cn("relative grid grid-cols-[minmax(0,1fr)] items-center overflow-hidden", ROW_CONTENT_HEIGHT)}>
+								{flexRender(cell.column.columnDef.cell, cell.getContext())}
+							</div>
+						)}
+					</TableCell>
+				);
+			})}
+		</TableRow>
+	);
+}, areLogsRowPropsEqual);
 
 interface DataTableProps {
 	columns: ColumnDef<LogEntry>[];
@@ -59,6 +161,7 @@ export function LogsDataTable({
 	onReorderColumns,
 	tableMeta,
 }: DataTableProps) {
+	const { t } = useTranslation("observability");
 	const [sorting, setSorting] = useState<SortingState>([{ id: pagination.sort_by, desc: pagination.order === "desc" }]);
 	const [pageSizePref, setPageSizePref, pageSizeHydrated] = useTablePageSizePreference("bifrost.logs.pageSize");
 
@@ -86,11 +189,17 @@ export function LogsDataTable({
 		[columnEntries, onReorderColumns],
 	);
 
-	// Refs to avoid stale closures in the page size effect
+	// Refs to avoid stale closures in the page size effect and row click handler
 	const paginationRef = useRef(pagination);
 	const onPaginationChangeRef = useRef(onPaginationChange);
+	const onRowClickRef = useRef(onRowClick);
 	paginationRef.current = pagination;
 	onPaginationChangeRef.current = onPaginationChange;
+	onRowClickRef.current = onRowClick;
+
+	const handleCellClick = useCallback((log: LogEntry, columnId: string) => {
+		onRowClickRef.current?.(log, columnId);
+	}, []);
 
 	// Apply the page-size preference as the `limit` query param. Wait until the
 	// localStorage value has hydrated — writing the pre-hydration default would
@@ -138,6 +247,12 @@ export function LogsDataTable({
 	const table = useReactTable({
 		data,
 		columns,
+		// A log can appear both as its own row and inside an expanded chain or session, so the
+		// expansion kind is part of the row id.
+		getRowId: (row) => {
+			const kind = (row as DisplayLogEntry).__rowKind;
+			return kind ? `${kind}:${row.id}` : row.id;
+		},
 		getCoreRowModel: getCoreRowModel(),
 		manualPagination: true,
 		manualSorting: true,
@@ -170,7 +285,7 @@ export function LogsDataTable({
 	return (
 		<div className="flex h-full flex-col gap-2">
 			<div className="min-h-0 flex-1 overflow-hidden rounded-sm border">
-				<Table containerClassName="h-full overflow-auto">
+				<Table containerClassName="@container/logs-table h-full overflow-auto" data-testid="logs-table">
 					<thead className={cn("[&_tr]:border-b px-2 sticky top-0 z-10 bg-[#f9f9f9] dark:bg-[#27272a]")}>
 						{table.getHeaderGroups().map((headerGroup) => (
 							<tr
@@ -200,16 +315,21 @@ export function LogsDataTable({
 					<TableBody>
 						<TableRow className="hover:bg-transparent">
 							<TableCell colSpan={columns.length} className="h-12 text-center">
-								<div className="text-muted-foreground flex items-center justify-center gap-2 text-sm">
+								{/* The row spans the whole scrollable table, so centring within it lands
+								    off to the right; sticking to the visible width keeps it in view. */}
+								<div
+									className="text-muted-foreground sticky left-4 flex w-[calc(100cqw-2rem)] items-center justify-center gap-2 text-sm"
+									data-testid="logs-table-status-row"
+								>
 									{loading ? (
 										<>
 											<RefreshCw className="h-4 w-4 animate-spin" />
-											Loading logs...
+											{t("logs.loading")}
 										</>
 									) : polling ? (
 										<>
 											<RefreshCw className="h-4 w-4 animate-spin" />
-											Waiting for new logs...
+											{t("logs.waitingForNew")}
 										</>
 									) : (
 										<Button
@@ -220,52 +340,35 @@ export function LogsDataTable({
 											variant={"ghost"}
 										>
 											{loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
-											Refresh
+											{t("labels.refresh")}
 										</Button>
 									)}
 								</div>
 							</TableCell>
 						</TableRow>
 						{table.getRowModel().rows.length ? (
-							table.getRowModel().rows.map((row) => (
-								<TableRow
-									key={row.id}
-									className={cn(
-										"hover:bg-muted/50 group/table-row min-h-[40px] cursor-pointer",
-										(row.original as DisplayLogEntry).__chainChild && "bg-muted/30 border-l-2 border-l-zinc-300 dark:border-l-zinc-600",
-									)}
-								>
-									{row.getVisibleCells().map((cell) => {
-										const pinned = cell.column.getIsPinned();
-										const size = cell.column.getSize();
-										return (
-											<TableCell
-												onClick={() => onRowClick?.(row.original, cell.column.id)}
-												key={cell.id}
-												style={{
-													width: size,
-													minWidth: size,
-													maxWidth: size,
-													...buildPinStyle(cell.column, pinOffsets),
-												}}
-												className={cn(
-													"py-1.5 align-middle",
-													pinned && "bg-card",
-													cell.column.id === lastLeftPinId && PIN_SHADOW_LEFT,
-													cell.column.id === firstRightPinId && PIN_SHADOW_RIGHT,
-													"group-hover/table-row:bg-[#f7f7f7] dark:group-hover/table-row:bg-[#232327]",
-												)}
-											>
-												{flexRender(cell.column.columnDef.cell, cell.getContext())}
-											</TableCell>
-										);
-									})}
-								</TableRow>
-							))
+							table
+								.getRowModel()
+								.rows.map((row) => (
+									<LogsTableRow
+										key={row.id}
+										row={row}
+										log={row.original}
+										columns={columns}
+										columnOrder={columnOrder}
+										columnVisibility={columnVisibility}
+										columnPinning={columnPinning}
+										pinOffsets={pinOffsets}
+										lastLeftPinId={lastLeftPinId}
+										firstRightPinId={firstRightPinId}
+										tableMeta={tableMeta}
+										onCellClick={handleCellClick}
+									/>
+								))
 						) : loading ? null : (
 							<TableRow>
 								<TableCell colSpan={columns.length} className="h-24 text-center">
-									No results found. Try adjusting your filters and/or time range.
+									{t("mcpLogs.noResults")}
 								</TableCell>
 							</TableRow>
 						)}
@@ -276,12 +379,16 @@ export function LogsDataTable({
 			{/* Pagination Footer */}
 			<div className="flex shrink-0 items-center justify-between text-xs" data-testid="pagination">
 				<div className="text-muted-foreground flex items-center gap-2">
-					{startItem.toLocaleString()}-{endItem.toLocaleString()} of {totalItems.toLocaleString()} entries
+					{t("logs.entryRange", {
+						start: startItem.toLocaleString(getLocale()),
+						end: endItem.toLocaleString(getLocale()),
+						total: totalItems.toLocaleString(getLocale()),
+					})}
 				</div>
 
 				<div className="flex items-center gap-3">
 					<div className="flex items-center gap-1.5">
-						<span className="text-muted-foreground">Rows per page</span>
+						<span className="text-muted-foreground">{t("logs.rowsPerPage")}</span>
 						<ComboboxSelect
 							options={pageSizeOptions}
 							value={String(pageSizePref)}
@@ -289,6 +396,7 @@ export function LogsDataTable({
 							disableSearch
 							hideClear
 							className="h-7 w-fit gap-1 text-xs"
+							aria-label={t("logs.rowsPerPage")}
 							data-testid="page-size-select"
 						/>
 					</div>
@@ -300,15 +408,13 @@ export function LogsDataTable({
 							onClick={() => goToPage(currentPage - 1)}
 							disabled={currentPage <= 1}
 							data-testid="prev-page"
-							aria-label="Previous page"
+							aria-label={t("labels.previousPage")}
 						>
 							<ChevronLeft className="size-3" />
 						</Button>
 
 						<div className="flex items-center gap-1">
-							<span>Page</span>
-							<span>{currentPage}</span>
-							<span>of {totalPages}</span>
+							<span>{t("logs.pageRange", { page: currentPage, total: totalPages })}</span>
 						</div>
 
 						<Button
@@ -317,7 +423,7 @@ export function LogsDataTable({
 							onClick={() => goToPage(currentPage + 1)}
 							disabled={totalPages === 0 || currentPage >= totalPages}
 							data-testid="next-page"
-							aria-label="Next page"
+							aria-label={t("labels.nextPage")}
 						>
 							<ChevronRight className="size-3" />
 						</Button>

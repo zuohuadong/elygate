@@ -7,10 +7,44 @@ const (
 	ConfigAdminPasswordKey = "admin_password"
 	ConfigIsAuthEnabledKey = "is_auth_enabled"
 	ConfigProxyKey         = "proxy_config"
-	// ConfigComplexityAnalyzerConfigKey stores the persisted analyzer config JSON.
+	// ConfigComplexityAnalyzerConfigKey and ConfigComplexitySemanticConfigKey are the two rows the
+	// Complexity Router's settings were saved in. Only migrations touch them: earlier ones bring an
+	// old release's rows up to date, then routing_rules_to_model_routers reads them once, to give
+	// the routers it makes from tier rules those settings, and leaves them in place.
 	ConfigComplexityAnalyzerConfigKey = "complexity_analyzer_config"
-	ConfigRestartRequiredKey          = "restart_required"
-	ConfigHeaderFilterKey             = "header_filter_config"
+	ConfigComplexitySemanticConfigKey = "complexity_semantic_config"
+	// ConfigComplexitySemanticDimensionsKey stores the embedding width each
+	// provider/model pair has been observed to return.
+	//
+	// It is observed runtime state, not configuration, so it has a row of its own,
+	// which also keeps it inert to older binaries.
+	//
+	// The width is only knowable by embedding something, so without it every
+	// boot pays a batch of embeddings purely to re-learn a number that has not
+	// changed — even when the generation it identifies is already complete in
+	// the vector store. Remembering it lets a restart adopt that generation
+	// having called no provider at all.
+	ConfigComplexitySemanticDimensionsKey = "complexity_semantic_dimensions"
+	// ConfigComplexitySemanticGenerationsKey stores which exemplar generation
+	// each node is currently using, so retired ones can be reclaimed.
+	//
+	// A generation is only safe to delete once no node is serving it, and no
+	// node can observe another's state directly — OSS has no cluster transport
+	// at all, so a node that never learned about a configuration change keeps
+	// serving an older generation indefinitely. Deleting on a timer would pull
+	// those vectors out from under it. Registration inverts that: a node in use
+	// says so, and anything unclaimed is genuinely unreachable.
+	//
+	// Written under a distributed lock because every node updates the same row.
+	ConfigComplexitySemanticGenerationsKey = "complexity_semantic_generations"
+	ConfigRestartRequiredKey               = "restart_required"
+	ConfigHeaderFilterKey                  = "header_filter_config"
+	// ConfigProxyHashKey stores the hash of the proxy_config config.json last applied. It is its own
+	// row because the proxy row is saved whole by the dashboard, which would wipe a hash kept inside it.
+	ConfigProxyHashKey = "proxy_config_hash"
+	// ConfigWarpHashKey stores the hash of the warp section config.json last applied, in its own row
+	// for the same reason.
+	ConfigWarpHashKey = "warp_config_hash"
 )
 
 // Keys for the ClientConfig.MetadataJSON blob.
@@ -35,11 +69,36 @@ type GlobalProxyConfig struct {
 	Password      string                  `json:"password,omitempty"`        // Optional authentication password
 	NoProxy       string                  `json:"no_proxy,omitempty"`        // Comma-separated list of hosts to bypass proxy
 	Timeout       int                     `json:"timeout"`                   // Connection timeout in seconds
-	SkipTLSVerify bool                    `json:"skip_tls_verify,omitempty"` // Skip TLS certificate verification
+	SkipTLSVerify bool                    `json:"skip_tls_verify,omitempty"` // Skip verifying the certificate of an https:// proxy itself (never the targets)
+	// CACertPEM is the proxy's CA: trusted for the TLS hop to an https:// proxy and for
+	// TLS through a TLS-inspecting proxy, on top of the system roots.
+	CACertPEM string `json:"ca_cert_pem,omitempty"`
 	// Entity enablement flags
 	EnableForSCIM      bool `json:"enable_for_scim"`      // Enable proxy for SCIM requests (enterprise only)
 	EnableForInference bool `json:"enable_for_inference"` // Enable proxy for inference requests
 	EnableForAPI       bool `json:"enable_for_api"`       // Enable proxy for API requests
+}
+
+// ToNetwork converts the stored global proxy config into the form the HTTP client
+// factory takes. nil stays nil.
+func (c *GlobalProxyConfig) ToNetwork() *network.GlobalProxyConfig {
+	if c == nil {
+		return nil
+	}
+	return &network.GlobalProxyConfig{
+		Enabled:            c.Enabled,
+		Type:               c.Type,
+		URL:                c.URL,
+		Username:           c.Username,
+		Password:           c.Password,
+		NoProxy:            c.NoProxy,
+		Timeout:            c.Timeout,
+		SkipTLSVerify:      c.SkipTLSVerify,
+		CACertPEM:          c.CACertPEM,
+		EnableForSCIM:      c.EnableForSCIM,
+		EnableForInference: c.EnableForInference,
+		EnableForAPI:       c.EnableForAPI,
+	}
 }
 
 // GlobalHeaderFilterConfig represents global header filtering configuration

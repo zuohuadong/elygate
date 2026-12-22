@@ -24,7 +24,7 @@ import (
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/plugins/logging"
-	"github.com/maximhq/bifrost/transports/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
 	"gorm.io/gorm"
 )
@@ -39,18 +39,112 @@ var batchIDPattern = regexp.MustCompile(`^[a-zA-Z0-9._-]{8,64}$`)
 
 var ErrEmployeeInactive = errors.New("employee account is inactive")
 
-type Handler struct {
-	store       *Store
-	configStore configstore.ConfigStore
-	logManager  logging.LogManager
-	dummyHash   string
-	loginMu     sync.Mutex
-	loginLimits map[string]loginLimit
+// EmployeeAuditAppender records one employee mutation event. It runs
+// inside the caller's transaction so the mutation and its audit entry commit
+// together. An error aborts the mutation.
+type EmployeeAuditAppender func(context.Context, *gorm.DB, EmployeeAuditEvent) error
+
+type EmployeeAuditEvent struct {
+	Action          string
+	Resource        string
+	ResourceID      string
+	Before          any
+	After           any
+	AuditAuthMethod string
 }
 
-type loginLimit struct {
-	Attempts int
-	ResetAt  time.Time
+type Handler struct {
+	store        *Store
+	configStore  configstore.ConfigStore
+	logManager   logging.LogManager
+	dummyHash    string
+	loginLimiter lib.PasswordLimiter
+
+	auditMu                         sync.RWMutex
+	auditAppenderFactory            func(*fasthttp.RequestCtx) EmployeeAuditAppender
+	selfServiceAuditAppenderFactory func(*fasthttp.RequestCtx, string) EmployeeAuditAppender
+	loginFailureAuditor             func(context.Context) error
+}
+
+// SetAuditAppenderFactory binds trusted request identity to a transactional
+// appender. The server selects compact or signed persistence.
+func (h *Handler) SetAuditAppenderFactory(factory func(*fasthttp.RequestCtx) EmployeeAuditAppender) {
+	h.auditMu.Lock()
+	h.auditAppenderFactory = factory
+	h.auditMu.Unlock()
+}
+
+// SetSelfServiceAuditAppenderFactory receives an employee ID only after password
+// or session authentication. It must not use administrator request identity.
+func (h *Handler) SetSelfServiceAuditAppenderFactory(factory func(*fasthttp.RequestCtx, string) EmployeeAuditAppender) {
+	h.auditMu.Lock()
+	h.selfServiceAuditAppenderFactory = factory
+	h.auditMu.Unlock()
+}
+
+// SetLoginFailureAuditor cannot receive request identity or credential content:
+// rejected credentials do not identify an authenticated employee.
+func (h *Handler) SetLoginFailureAuditor(auditor func(context.Context) error) {
+	h.auditMu.Lock()
+	h.loginFailureAuditor = auditor
+	h.auditMu.Unlock()
+}
+
+func (h *Handler) administrationStore(request *fasthttp.RequestCtx) *Store {
+	h.auditMu.RLock()
+	factory := h.auditAppenderFactory
+	h.auditMu.RUnlock()
+	var appender EmployeeAuditAppender
+	if factory != nil {
+		appender = factory(request)
+	}
+	return h.storeWithAudit(appender)
+}
+
+func (h *Handler) selfServiceStore(request *fasthttp.RequestCtx, employeeID string) *Store {
+	h.auditMu.RLock()
+	factory := h.selfServiceAuditAppenderFactory
+	h.auditMu.RUnlock()
+	var appender EmployeeAuditAppender
+	if factory != nil {
+		appender = factory(request, employeeID)
+	}
+	return h.storeWithAudit(appender)
+}
+
+func (h *Handler) storeWithAudit(appender EmployeeAuditAppender) *Store {
+	if appender == nil {
+		appender = func(context.Context, *gorm.DB, EmployeeAuditEvent) error {
+			return errors.New("employee mutation audit is not configured")
+		}
+	}
+	return &Store{configStore: h.store.configStore, auditAppender: appender}
+}
+
+func (h *Handler) rejectLogin(request *fasthttp.RequestCtx, ctx context.Context) {
+	h.auditMu.RLock()
+	auditor := h.loginFailureAuditor
+	h.auditMu.RUnlock()
+	// Audit unavailability must not conceal a credential rejection or undo
+	// the account lockout counter that already committed.
+	if auditor == nil || auditor(ctx) != nil {
+		request.SetUserValue(lib.FastHTTPUserValueAuditPersistenceFailed, true)
+		request.Response.Header.Set(lib.HeaderAuditStatus, "failed")
+	}
+	sendError(request, fasthttp.StatusUnauthorized, "用户名或密码错误")
+}
+
+func employeeMutationContext() (context.Context, context.CancelFunc) {
+	// A standard bounded context avoids fasthttp's server-lifetime Done channel.
+	return context.WithTimeout(context.Background(), 30*time.Second)
+}
+
+func sendAuditFailure(ctx *fasthttp.RequestCtx, err error) bool {
+	if !errors.Is(err, ErrEmployeeAudit) {
+		return false
+	}
+	sendError(ctx, fasthttp.StatusInternalServerError, "审计写入失败，操作未提交")
+	return true
 }
 
 func NewHandler(ctx context.Context, configStore configstore.ConfigStore, logManager logging.LogManager) (*Handler, error) {
@@ -64,7 +158,8 @@ func NewHandler(ctx context.Context, configStore configstore.ConfigStore, logMan
 	}
 	return &Handler{
 		store: store, configStore: configStore, logManager: logManager,
-		dummyHash: dummyHash, loginLimits: make(map[string]loginLimit),
+		dummyHash:    dummyHash,
+		loginLimiter: lib.NewBoundedPasswordLimiter(5, 15*time.Minute, 4096),
 	}, nil
 }
 
@@ -122,10 +217,11 @@ func sameOriginAdminRequest(ctx *fasthttp.RequestCtx) bool {
 	if err != nil || parsed.Host == "" {
 		return false
 	}
-	host := strings.TrimSpace(string(ctx.Request.Header.Peek("X-Forwarded-Host")))
-	if host == "" {
-		host = string(ctx.Host())
-	}
+	// The request Host is the only trust anchor available here. A client can
+	// supply X-Forwarded-Host directly unless a trusted proxy strips and
+	// rewrites it before this handler, so accepting that header would let a
+	// cross-site request choose an Origin that passes this check.
+	host := string(ctx.Host())
 	return strings.EqualFold(parsed.Host, host)
 }
 
@@ -183,14 +279,7 @@ func (h *Handler) CheckVirtualKeyValueAccess(ctx context.Context, virtualKeyValu
 }
 
 func (h *Handler) virtualKeyID(ctx context.Context, value string) (string, error) {
-	virtualKey, err := h.configStore.GetVirtualKeyByValue(ctx, value)
-	if err != nil || virtualKey == nil {
-		if err != nil {
-			return "", err
-		}
-		return "", gorm.ErrRecordNotFound
-	}
-	return virtualKey.ID, nil
+	return configstore.LookupVirtualKeyID(ctx, h.configStore, value)
 }
 
 type employeePayload struct {
@@ -254,7 +343,7 @@ func validateEmployeePayload(payload employeePayload) error {
 	return nil
 }
 
-func (h *Handler) validateVirtualKeys(ctx *fasthttp.RequestCtx, ids []string) error {
+func (h *Handler) validateVirtualKeys(ctx context.Context, ids []string) error {
 	for _, id := range ids {
 		if strings.TrimSpace(id) == "" {
 			continue
@@ -314,7 +403,9 @@ func (h *Handler) createEmployee(ctx *fasthttp.RequestCtx) {
 		sendError(ctx, 400, "每名员工必须绑定一个专属虚拟密钥")
 		return
 	}
-	if err := h.validateVirtualKeys(ctx, payload.VirtualKeyIDs); err != nil {
+	opCtx, cancel := employeeMutationContext()
+	defer cancel()
+	if err := h.validateVirtualKeys(opCtx, payload.VirtualKeyIDs); err != nil {
 		sendError(ctx, 400, err.Error())
 		return
 	}
@@ -324,7 +415,10 @@ func (h *Handler) createEmployee(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	employee := employeeFromPayload(payload)
-	if err := h.store.Create(ctx, &employee, password, payload.VirtualKeyIDs); err != nil {
+	if err := h.administrationStore(ctx).Create(opCtx, &employee, password, payload.VirtualKeyIDs); err != nil {
+		if sendAuditFailure(ctx, err) {
+			return
+		}
 		if strings.Contains(strings.ToLower(err.Error()), "unique") {
 			sendError(ctx, 409, "用户名已存在")
 			return
@@ -332,7 +426,7 @@ func (h *Handler) createEmployee(ctx *fasthttp.RequestCtx) {
 		sendError(ctx, 500, "创建员工失败")
 		return
 	}
-	keys, _ := h.virtualKeysForEmployee(ctx, employee.ID)
+	keys, _ := h.virtualKeysForEmployee(opCtx, employee.ID)
 	sendJSON(ctx, map[string]any{"employee": EmployeeView{Employee: employee, VirtualKeys: keys}, "temporary_password": password})
 }
 
@@ -354,6 +448,9 @@ func (h *Handler) importEmployees(ctx *fasthttp.RequestCtx) {
 		sendError(ctx, 400, "批次号需为 8-64 位字母、数字、点、下划线或连字符")
 		return
 	}
+	// A full 500-person batch hashes every password before committing.
+	opCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
 	entries := make([]BulkCreateEntry, 0, len(request.Employees))
 	credentials := make([]map[string]string, 0, len(request.Employees))
 	seenUsers := make(map[string]struct{}, len(request.Employees))
@@ -379,7 +476,7 @@ func (h *Handler) importEmployees(ctx *fasthttp.RequestCtx) {
 			return
 		}
 		seenKeys[keyID] = struct{}{}
-		if err := h.validateVirtualKeys(ctx, []string{keyID}); err != nil {
+		if err := h.validateVirtualKeys(opCtx, []string{keyID}); err != nil {
 			sendError(ctx, 400, err.Error())
 			return
 		}
@@ -399,8 +496,11 @@ func (h *Handler) importEmployees(ctx *fasthttp.RequestCtx) {
 	}
 	digestBytes := sha256.Sum256(digestPayload)
 	digest := hex.EncodeToString(digestBytes[:])
-	alreadyImported, err := h.store.BulkCreateImport(ctx, request.BatchID, digest, entries)
+	alreadyImported, err := h.administrationStore(ctx).BulkCreateImport(opCtx, request.BatchID, digest, entries)
 	if err != nil {
+		if sendAuditFailure(ctx, err) {
+			return
+		}
 		if errors.Is(err, ErrImportBatchConflict) {
 			sendError(ctx, 409, "批次号已被不同清单使用")
 			return
@@ -421,7 +521,12 @@ func (h *Handler) rollbackImport(ctx *fasthttp.RequestCtx) {
 		sendError(ctx, 400, "批次号无效")
 		return
 	}
-	deleted, err := h.store.RollbackImport(ctx, batchID)
+	opCtx, cancel := employeeMutationContext()
+	defer cancel()
+	deleted, err := h.administrationStore(ctx).RollbackImport(opCtx, batchID)
+	if sendAuditFailure(ctx, err) {
+		return
+	}
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		sendError(ctx, 404, "导入批次不存在")
 		return
@@ -447,13 +552,18 @@ func (h *Handler) updateEmployee(ctx *fasthttp.RequestCtx) {
 		sendError(ctx, 400, "每名员工必须保留一个专属虚拟密钥")
 		return
 	}
-	if err := h.validateVirtualKeys(ctx, payload.VirtualKeyIDs); err != nil {
+	opCtx, cancel := employeeMutationContext()
+	defer cancel()
+	if err := h.validateVirtualKeys(opCtx, payload.VirtualKeyIDs); err != nil {
 		sendError(ctx, 400, err.Error())
 		return
 	}
 	employee := employeeFromPayload(payload)
 	employee.ID, _ = ctx.UserValue("employee_id").(string)
-	if err := h.store.Update(ctx, &employee, payload.VirtualKeyIDs); err != nil {
+	if err := h.administrationStore(ctx).Update(opCtx, &employee, payload.VirtualKeyIDs); err != nil {
+		if sendAuditFailure(ctx, err) {
+			return
+		}
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			sendError(ctx, 404, "员工不存在")
 			return
@@ -469,8 +579,12 @@ func (h *Handler) updateEmployee(ctx *fasthttp.RequestCtx) {
 		sendError(ctx, 500, "更新员工失败")
 		return
 	}
-	updated, _ := h.store.Get(ctx, employee.ID)
-	keys, _ := h.virtualKeysForEmployee(ctx, employee.ID)
+	updated, err := h.store.Get(opCtx, employee.ID)
+	if err != nil {
+		sendError(ctx, 500, "读取更新后的员工失败")
+		return
+	}
+	keys, _ := h.virtualKeysForEmployee(opCtx, employee.ID)
 	sendJSON(ctx, map[string]any{"employee": EmployeeView{Employee: *updated, VirtualKeys: keys}})
 }
 
@@ -481,7 +595,12 @@ func (h *Handler) resetPassword(ctx *fasthttp.RequestCtx) {
 		sendError(ctx, 500, "生成临时密码失败")
 		return
 	}
-	if err := h.store.ResetPassword(ctx, employeeID, password); err != nil {
+	opCtx, cancel := employeeMutationContext()
+	defer cancel()
+	if err := h.administrationStore(ctx).ResetPassword(opCtx, employeeID, password); err != nil {
+		if sendAuditFailure(ctx, err) {
+			return
+		}
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			sendError(ctx, 404, "员工不存在")
 			return
@@ -501,16 +620,24 @@ func (h *Handler) login(ctx *fasthttp.RequestCtx) {
 		sendError(ctx, 400, "请求格式错误")
 		return
 	}
-	limitKey := ctx.RemoteAddr().String() + "|" + normalizeUsername(payload.Username)
-	if !h.allowLoginAttempt(limitKey) {
+	finish, allowed := h.loginLimiter.Begin(ctx.RemoteIP().String(), "")
+	if !allowed {
 		sendError(ctx, 429, "登录尝试过于频繁，请稍后再试")
 		return
 	}
-	employee, err := h.store.GetByUsername(ctx, payload.Username)
+	authenticated := false
+	defer func() { finish(authenticated) }()
+	mutationCtx, cancel := employeeMutationContext()
+	defer cancel()
+	employee, err := h.store.GetByUsername(mutationCtx, payload.Username)
 	if err != nil {
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			sendError(ctx, 500, "登录状态读取失败，请重试")
+			return
+		}
 		// 对不存在的用户执行同成本比较，避免明显的用户名枚举时序差异。
 		_, _ = encrypt.CompareHash(h.dummyHash, payload.Password)
-		sendError(ctx, 401, "用户名或密码错误")
+		h.rejectLogin(ctx, mutationCtx)
 		return
 	}
 	if !employee.IsActive {
@@ -523,8 +650,13 @@ func (h *Handler) login(ctx *fasthttp.RequestCtx) {
 	}
 	matched, compareErr := encrypt.CompareHash(employee.PasswordHash, payload.Password)
 	if compareErr != nil || !matched {
-		_ = h.store.RecordFailedLogin(ctx, employee)
-		sendError(ctx, 401, "用户名或密码错误")
+		if err := h.store.RecordFailedLogin(mutationCtx, employee); err != nil {
+			// Do not hide a failed lockout write behind a normal 401: without
+			// persistence, repeated guesses could bypass the account lockout.
+			sendError(ctx, fasthttp.StatusInternalServerError, "登录状态更新失败，请重试")
+			return
+		}
+		h.rejectLogin(ctx, mutationCtx)
 		return
 	}
 	token, err := randomSecret(32)
@@ -538,38 +670,27 @@ func (h *Handler) login(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	expires := time.Now().Add(12 * time.Hour)
-	if err := h.store.CreateSession(ctx, employee.ID, encrypt.HashSHA256(token), encrypt.HashSHA256(csrf), expires); err != nil {
+	err = h.selfServiceStore(ctx, employee.ID).LoginSession(mutationCtx, SessionLogin{
+		EmployeeID: employee.ID, VerifiedPasswordHash: employee.PasswordHash,
+		TokenHash: encrypt.HashSHA256(token), CSRFTokenHash: encrypt.HashSHA256(csrf), ExpiresAt: expires,
+	})
+	if err != nil {
+		if sendAuditFailure(ctx, err) {
+			return
+		}
+		if errors.Is(err, ErrEmployeeCredentialsChanged) {
+			sendError(ctx, 401, "账号状态已变化，请重新登录")
+			return
+		}
 		sendError(ctx, 500, "创建会话失败")
 		return
 	}
-	_ = h.store.RecordSuccessfulLogin(ctx, employee.ID)
-	h.clearLoginLimit(limitKey)
+	// Release the password-attempt reservation only after the session is durable;
+	// a storage failure must not make a failed login look successful to the limiter.
+	authenticated = true
 	setEmployeeCookie(ctx, token, expires)
 	setCSRFCookie(ctx, csrf, expires)
 	sendJSON(ctx, map[string]any{"employee": employee, "csrf_token": csrf})
-}
-
-func (h *Handler) allowLoginAttempt(key string) bool {
-	h.loginMu.Lock()
-	defer h.loginMu.Unlock()
-	now := time.Now()
-	limit := h.loginLimits[key]
-	if limit.ResetAt.IsZero() || !limit.ResetAt.After(now) {
-		limit = loginLimit{ResetAt: now.Add(15 * time.Minute)}
-	}
-	if limit.Attempts >= 20 {
-		h.loginLimits[key] = limit
-		return false
-	}
-	limit.Attempts++
-	h.loginLimits[key] = limit
-	return true
-}
-
-func (h *Handler) clearLoginLimit(key string) {
-	h.loginMu.Lock()
-	delete(h.loginLimits, key)
-	h.loginMu.Unlock()
 }
 
 func setEmployeeCookie(ctx *fasthttp.RequestCtx, value string, expires time.Time) {
@@ -612,8 +733,14 @@ func (h *Handler) authenticated(ctx *fasthttp.RequestCtx, requireCSRF bool) (*Em
 		sendError(ctx, 401, "请先登录")
 		return nil, nil, false
 	}
-	session, employee, err := h.store.Session(ctx, encrypt.HashSHA256(token))
-	if err != nil || employee == nil || !employee.IsActive {
+	authCtx, cancel := employeeMutationContext()
+	defer cancel()
+	session, employee, err := h.store.Session(authCtx, encrypt.HashSHA256(token))
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		sendError(ctx, 500, "登录状态读取失败，请重试")
+		return nil, nil, false
+	}
+	if err != nil || !employee.IsActive {
 		clearEmployeeCookie(ctx)
 		sendError(ctx, 401, "登录已过期")
 		return nil, nil, false
@@ -640,11 +767,19 @@ func (h *Handler) sessionStatus(ctx *fasthttp.RequestCtx) {
 }
 
 func (h *Handler) logout(ctx *fasthttp.RequestCtx) {
-	session, _, ok := h.authenticated(ctx, true)
+	session, employee, ok := h.authenticated(ctx, true)
 	if !ok {
 		return
 	}
-	_ = h.store.DeleteSession(ctx, session.TokenHash)
+	mutationCtx, cancel := employeeMutationContext()
+	defer cancel()
+	if err := h.selfServiceStore(ctx, employee.ID).LogoutSession(mutationCtx, *session); err != nil {
+		if sendAuditFailure(ctx, err) {
+			return
+		}
+		sendError(ctx, 500, "退出登录失败，请重试")
+		return
+	}
 	clearEmployeeCookie(ctx)
 	ctx.SetStatusCode(fasthttp.StatusNoContent)
 }
@@ -666,19 +801,36 @@ func (h *Handler) changePassword(ctx *fasthttp.RequestCtx) {
 		sendError(ctx, 400, err.Error())
 		return
 	}
-	matched, _ := encrypt.CompareHash(employee.PasswordHash, payload.CurrentPassword)
-	if !matched {
+	finish, allowed := h.loginLimiter.Begin(ctx.RemoteIP().String(), normalizeUsername(employee.Username))
+	if !allowed {
+		sendError(ctx, 429, "密码验证过于频繁，请稍后再试")
+		return
+	}
+	committed := false
+	defer func() { finish(committed) }()
+	matched, compareErr := encrypt.CompareHash(employee.PasswordHash, payload.CurrentPassword)
+	if compareErr != nil || !matched {
 		sendError(ctx, 401, "当前密码错误")
 		return
 	}
-	if err := h.store.ChangePassword(ctx, employee.ID, payload.NewPassword); err != nil {
+	mutationCtx, cancel := employeeMutationContext()
+	defer cancel()
+	err := h.selfServiceStore(ctx, employee.ID).ChangePassword(mutationCtx, PasswordChange{
+		EmployeeID: employee.ID, VerifiedPasswordHash: employee.PasswordHash,
+		NewPassword: payload.NewPassword, KeepTokenHash: session.TokenHash,
+	})
+	if err != nil {
+		if sendAuditFailure(ctx, err) {
+			return
+		}
+		if errors.Is(err, ErrEmployeeCredentialsChanged) {
+			sendError(ctx, 401, "账号状态已变化，请重新登录")
+			return
+		}
 		sendError(ctx, 500, "修改密码失败")
 		return
 	}
-	if err := h.store.DeleteOtherSessions(ctx, employee.ID, session.TokenHash); err != nil {
-		sendError(ctx, 500, "密码已更新，但会话清理失败，请重新登录")
-		return
-	}
+	committed = true
 	sendJSON(ctx, map[string]string{"message": "密码已更新"})
 }
 

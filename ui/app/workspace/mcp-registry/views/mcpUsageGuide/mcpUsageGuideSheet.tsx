@@ -4,39 +4,57 @@ import { SearchSelect } from "@/components/ui/searchSelect";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useDebouncedValue } from "@/hooks/useDebounce";
+import { IS_ENTERPRISE } from "@/lib/constants/config";
 import { useGetCoreConfigQuery, useGetMCPClientsQuery, useGetVirtualKeysQuery } from "@/lib/store";
 import { cn } from "@/lib/utils";
-import { Check, Globe2, KeyRound, Server, SquareTerminal } from "lucide-react";
-import { parseAsArrayOf, parseAsBoolean, parseAsString, parseAsStringLiteral, useQueryStates } from "nuqs";
+import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
+import { useGetSCIMProvidersQuery } from "@enterprise/lib/store/apis/scimApi";
+import { Link } from "@tanstack/react-router";
+import { Check, Fingerprint, Globe2, KeyRound, Server, ShieldCheck } from "lucide-react";
+import { parseAsArrayOf, parseAsString, parseAsStringLiteral, useQueryStates } from "nuqs";
 import { useEffect, useMemo, useState } from "react";
+import { Trans, useTranslation } from "react-i18next";
 import { HARNESSES } from "./harnesses";
 import { PlatformSelect } from "./platformSelect";
-import type { HarnessID, HarnessPlatform, ServerScope, VirtualKeyOption } from "./types";
-import { isClientAllowedForVirtualKey, maskSecret } from "./utils";
+import type { AuthMethod, HarnessID, HarnessPlatform, ServerScope, VirtualKeyOption } from "./types";
+import { buildMCPHeaders, isClientAllowedForVirtualKey, maskSecret } from "./utils";
 
 // Literal value sets driving the URL-persisted enums.
 const HARNESS_IDS = HARNESSES.map((h) => h.id);
 const HARNESS_PLATFORMS: HarnessPlatform[] = ["macos", "windows", "linux"];
 const SERVER_SCOPES: ServerScope[] = ["all", "selected"];
+const AUTH_METHODS: AuthMethod[] = ["virtual_key", "oauth", "idp_token"];
 
-export function MCPUsageGuideSheet() {
+const AUTH_METHOD_ICONS: Record<AuthMethod, typeof KeyRound> = {
+	virtual_key: KeyRound,
+	oauth: ShieldCheck,
+	idp_token: Fingerprint,
+};
+
+interface MCPUsageGuideSheetContentProps {
+	open: boolean;
+	onOpenChange: (open: boolean) => void;
+	/** Called when the sheet closes, to move focus back to whatever opened it. */
+	onCloseAutoFocus?: (event: Event) => void;
+}
+
+export function MCPUsageGuideSheetContent({ open, onOpenChange, onCloseAutoFocus }: MCPUsageGuideSheetContentProps) {
+	const { t } = useTranslation("mcp");
 	// ── URL-persisted settings (survive refresh) ─────────────────────────
 	// All user-facing selections live in query params so the install wizard
 	// can be reconstructed exactly after a reload or shared via the URL.
 	const [urlState, setUrlState] = useQueryStates(
 		{
-			install: parseAsBoolean.withDefault(false),
 			harness: parseAsStringLiteral(HARNESS_IDS).withDefault("claude-code"),
 			platform: parseAsStringLiteral(HARNESS_PLATFORMS).withDefault("macos"),
 			scope: parseAsStringLiteral(SERVER_SCOPES).withDefault("all"),
+			auth: parseAsStringLiteral(AUTH_METHODS).withDefault("virtual_key"),
 			vk: parseAsString,
 			servers: parseAsArrayOf(parseAsString).withDefault([]),
 		},
 		// Use replace (default) so tab/scope clicks don't spam browser history.
 		{ history: "replace" },
 	);
-	const open = urlState.install;
-	const setOpen = (value: boolean) => setUrlState({ install: value });
 	const harness = urlState.harness;
 	const platform = urlState.platform;
 	const serverScope = urlState.scope;
@@ -49,13 +67,21 @@ export function MCPUsageGuideSheet() {
 
 	// ── Queries ──────────────────────────────────────────────────────────
 	const { data: bifrostConfig } = useGetCoreConfigQuery({ fromDB: true }, { skip: !open });
+	// The identity-provider path is enterprise-only and needs an enabled provider to
+	// authenticate against. The SCIM query is stubbed to [] in OSS builds. Each lookup
+	// is skipped without the View its endpoint needs, so a caller missing one sees no
+	// identity provider / no keys to pick rather than a 403.
+	const hasUserProvisioningAccess = useRbac(RbacResource.UserProvisioning, RbacOperation.View);
+	const hasVirtualKeysAccess = useRbac(RbacResource.VirtualKeys, RbacOperation.View);
+	const canReadScimProviders = IS_ENTERPRISE && hasUserProvisioningAccess;
+	const { data: scimProviders } = useGetSCIMProvidersQuery(undefined, { skip: !open || !canReadScimProviders });
 	const { data: virtualKeysData, isFetching: isFetchingVirtualKeys } = useGetVirtualKeysQuery(
 		{ limit: 50, search: debouncedVirtualKeySearch || undefined },
-		{ skip: !open },
+		{ skip: !open || urlState.auth !== "virtual_key" || !hasVirtualKeysAccess },
 	);
 	const { data: mcpClientsData, isFetching: isFetchingMCPClients } = useGetMCPClientsQuery(
 		{ limit: 50 },
-		{ skip: !open || !selectedVirtualKey, refetchOnMountOrArgChange: true },
+		{ skip: !open || urlState.auth !== "virtual_key" || !selectedVirtualKey, refetchOnMountOrArgChange: true },
 	);
 
 	// ── Derived data ─────────────────────────────────────────────────────
@@ -85,9 +111,64 @@ export function MCPUsageGuideSheet() {
 		[allowedMCPClients, urlState.servers],
 	);
 
-	const canGenerateCommand = !!selectedVirtualKey && (serverScope === "all" || selectedServers.length > 0);
+	// ── Authentication method ────────────────────────────────────────────
+	// Which credentials /mcp accepts is a server setting, so only the methods the
+	// gateway is actually configured for can produce a working config:
+	//   headers → virtual key and (enterprise) identity-provider token
+	//   both    → all three
+	//   oauth   → OAuth only; header credentials are rejected outright
+	const serverAuthMode = bifrostConfig?.client_config?.mcp_server_auth_mode ?? "headers";
+	const idpConfigured = !!scimProviders?.some((provider) => (provider as { enabled?: boolean }).enabled);
+
+	const availableAuthMethods = useMemo<AuthMethod[]>(() => {
+		const methods: AuthMethod[] = [];
+		if (serverAuthMode !== "oauth") methods.push("virtual_key");
+		if (serverAuthMode !== "headers") methods.push("oauth");
+		if (serverAuthMode !== "oauth" && IS_ENTERPRISE && idpConfigured) methods.push("idp_token");
+		return methods;
+	}, [idpConfigured, serverAuthMode]);
+
+	// The identity-provider card stays visible without an enabled provider so the
+	// method is discoverable, just disabled with the reason.
+	const visibleAuthMethods = useMemo<AuthMethod[]>(() => {
+		const methods: AuthMethod[] = ["virtual_key", "oauth"];
+		if (IS_ENTERPRISE) methods.push("idp_token");
+		return methods;
+	}, []);
+
+	const authMethod = availableAuthMethods.includes(urlState.auth) ? urlState.auth : (availableAuthMethods[0] ?? "virtual_key");
+	const usesVirtualKey = authMethod === "virtual_key";
+
+	const headers = useMemo(
+		() =>
+			buildMCPHeaders({
+				authMethod,
+				selectedServers: serverScope === "selected" ? selectedServers : undefined,
+				virtualKey: selectedVirtualKey,
+			}),
+		[authMethod, selectedServers, serverScope, selectedVirtualKey],
+	);
+
+	const authMethodCopy: Record<AuthMethod, { label: string; description: string }> = {
+		virtual_key: { label: t("usageGuide.virtualKey"), description: t("usageGuide.virtualKeyDesc") },
+		oauth: { label: "OAuth", description: t("usageGuide.oauthDesc") }, // i18n-ignore: protocol name
+		idp_token: { label: t("usageGuide.idp"), description: t("usageGuide.idpDesc") },
+	};
+
+	const canGenerateCommand = usesVirtualKey ? !!selectedVirtualKey && (serverScope === "all" || selectedServers.length > 0) : true;
+	const emptyMessage = selectedVirtualKey ? t("usageGuide.selectServersOrRoot") : t("usageGuide.selectVirtualKey");
 
 	// ── Effects ──────────────────────────────────────────────────────────
+	// Keep the URL honest when the stored method is not one the gateway accepts
+	// (config changed, or a shared link from a differently configured instance).
+	// Waits for both sources availability is derived from, so a link carrying a
+	// still-valid method is not rewritten while the config is in flight.
+	useEffect(() => {
+		if (!open || !bifrostConfig || (canReadScimProviders && !scimProviders)) return;
+		if (availableAuthMethods.length === 0 || availableAuthMethods.includes(urlState.auth)) return;
+		setUrlState({ auth: availableAuthMethods[0] });
+	}, [availableAuthMethods, bifrostConfig, canReadScimProviders, open, scimProviders, setUrlState, urlState.auth]);
+
 	// Resolve the persisted virtual-key id into its full object, otherwise
 	// fall back to auto-selecting the first active key. Auto-selection is kept
 	// transient (not written to the URL) so it re-resolves on every open.
@@ -123,49 +204,95 @@ export function MCPUsageGuideSheet() {
 
 	// ── Render ───────────────────────────────────────────────────────────
 	return (
-		<>
-			<Button type="button" onClick={() => setOpen(true)} data-testid="mcp-usage-guide-trigger" variant="outline" className="h-8">
-				<SquareTerminal />
-				<span className="hidden sm:inline">Connect agent</span>
-			</Button>
-
-			<Sheet open={open} onOpenChange={setOpen}>
-				<SheetContent className="flex w-full flex-col overflow-y-auto p-0 pt-4 sm:max-w-2xl">
-					<SheetHeader className="flex flex-col items-start px-0 py-4" headerClassName="mb-0 sticky px-4 md:px-8 -top-4 bg-card z-10">
-						<div className="flex items-center gap-2">
-							<div>
-								<SheetTitle>Install Bifrost MCP</SheetTitle>
-								<SheetDescription>Build a copy-ready command or config for your agent harness.</SheetDescription>
-							</div>
+		<Sheet open={open} onOpenChange={onOpenChange}>
+			<SheetContent
+				resizeKey="mcp-usage-guide"
+				onCloseAutoFocus={onCloseAutoFocus}
+				className="flex w-full flex-col overflow-y-auto p-0 pt-4 sm:max-w-2xl"
+			>
+				<SheetHeader className="flex flex-col items-start px-0 py-4" headerClassName="mb-0 sticky px-4 md:px-8 -top-4 bg-card z-10">
+					<div className="flex items-center gap-2">
+						<div>
+							<SheetTitle>{t("usageGuide.title")}</SheetTitle>
+							<SheetDescription>{t("usageGuide.description")}</SheetDescription>
 						</div>
-					</SheetHeader>
+					</div>
+				</SheetHeader>
 
-					<div className="flex flex-col gap-6 px-4 py-4 md:px-8">
-						{/* ── Harness selector tabs ───────────────────────── */}
-						<section className="flex flex-col gap-2 transition-[border-color,background-color] duration-150 ease-out">
-							<div className="flex items-center gap-2 text-sm font-medium">
-								<span>Harness</span>
-							</div>
-							<Tabs value={harness} onValueChange={(value) => setUrlState({ harness: value as HarnessID })}>
-								{/* No overflow-x-auto: TabsList now collapses whatever does not fit
+				<div className="flex flex-col gap-6 px-4 py-4 md:px-8">
+					{/* ── Harness selector tabs ───────────────────────── */}
+					<section className="flex flex-col gap-2 transition-[border-color,background-color] duration-150 ease-out">
+						<div className="flex items-center gap-2 text-sm font-medium">
+							<span>{t("usageGuide.harness")}</span>
+						</div>
+						<Tabs value={harness} onValueChange={(value) => setUrlState({ harness: value as HarnessID })}>
+							{/* No overflow-x-auto: TabsList now collapses whatever does not fit
 								    into its own trailing dropdown, so the strip never clips. */}
-								<TabsList className="flex w-full flex-row justify-start rounded-sm">
-									{HARNESSES.map((h) => (
-										<TabsTrigger key={h.id} value={h.id} className="flex flex-none shrink-0 gap-2">
-											<div className="flex items-center gap-2">
-												{h.icon}
-												{h.label}
-											</div>
-										</TabsTrigger>
-									))}
-								</TabsList>
-							</Tabs>
-						</section>
+							<TabsList className="flex w-full flex-row justify-start rounded-sm">
+								{HARNESSES.map((h) => (
+									<TabsTrigger key={h.id} value={h.id} className="flex flex-none shrink-0 gap-2">
+										<div className="flex items-center gap-2">
+											{h.icon}
+											{h.label}
+										</div>
+									</TabsTrigger>
+								))}
+							</TabsList>
+						</Tabs>
+					</section>
 
-						{/* ── Virtual key picker ─────────────────────────── */}
+					{/* ── Authentication method ──────────────────────── */}
+					<section className="flex flex-col gap-2 transition-[border-color,background-color] duration-150 ease-out">
+						<div className="flex items-center gap-2 text-sm font-medium">
+							<span>{t("usageGuide.authentication")}</span>
+						</div>
+						<div className={cn("grid gap-2", visibleAuthMethods.length > 2 ? "sm:grid-cols-3" : "sm:grid-cols-2")}>
+							{visibleAuthMethods.map((method) => {
+								const { label } = authMethodCopy[method];
+								const Icon = AUTH_METHOD_ICONS[method];
+								const disabled = !availableAuthMethods.includes(method);
+								return (
+									<button
+										key={method}
+										type="button"
+										disabled={disabled}
+										onClick={() => setUrlState({ auth: method })}
+										className={cn(
+											"flex h-9 items-center gap-2 rounded-sm border px-3 py-2 text-left text-sm transition-[background-color,border-color,transform] duration-150 ease-out hover:bg-accent active:scale-[0.99]",
+											authMethod === method && "border-primary bg-primary/5",
+											disabled && "pointer-events-none opacity-50",
+										)}
+										data-testid={`mcp-usage-guide-auth-${method}`}
+									>
+										<Icon className="text-muted-foreground size-4 shrink-0" />
+										<span className="truncate font-medium">{label}</span>
+										{authMethod === method && <Check className="ml-auto size-4 shrink-0 text-green-600" />}
+									</button>
+								);
+							})}
+						</div>
+						<p className="text-muted-foreground text-xs">{authMethodCopy[authMethod].description}</p>
+						{!availableAuthMethods.includes("oauth") && (
+							<p className="text-muted-foreground text-xs">
+								<Trans
+									t={t}
+									i18nKey="usageGuide.oauthOff"
+									components={{
+										both: <span className="font-medium" />,
+										oauth: <span className="font-medium" />,
+										settings: <Link to="/workspace/config/mcp-gateway" className="text-primary underline" />,
+									}}
+								/>
+							</p>
+						)}
+						{IS_ENTERPRISE && !idpConfigured && <p className="text-muted-foreground text-xs">{t("usageGuide.idpNeedsProvider")}</p>}
+					</section>
+
+					{/* ── Virtual key picker ─────────────────────────── */}
+					{usesVirtualKey && (
 						<section className="flex flex-col gap-2 transition-[border-color,background-color] duration-150 ease-out">
 							<div className="flex items-center gap-2 text-sm font-medium">
-								<span>Virtual key</span>
+								<span>{t("usageGuide.virtualKey")}</span>
 							</div>
 							<SearchSelect<VirtualKeyOption>
 								async
@@ -189,7 +316,7 @@ export function MCPUsageGuideSheet() {
 										data-testid="mcp-usage-guide-vk-select"
 									>
 										<KeyRound className="text-muted-foreground size-4" />
-										<span className="truncate">{selectedVirtualKey?.name ?? "Search virtual keys"}</span>
+										<span className="truncate">{selectedVirtualKey?.name ?? t("usageGuide.searchVirtualKeys")}</span>
 										{selectedVirtualKey && (
 											<span className="text-muted-foreground ml-auto hidden font-mono text-xs sm:inline">
 												{maskSecret(selectedVirtualKey.value)}
@@ -206,90 +333,91 @@ export function MCPUsageGuideSheet() {
 										{selectedVirtualKey?.id === option.virtualKey.id && <Check className="ml-auto size-4 text-green-600" />}
 									</div>
 								)}
-								searchPlaceholder="Search virtual keys..."
-								emptyMessage="No active virtual keys found."
+								searchPlaceholder={t("usageGuide.searchVirtualKeysPlaceholder")}
+								emptyMessage={t("usageGuide.noActiveVirtualKeys")}
 								align="start"
 								className="w-full"
 								contentClassName="w-[var(--radix-popover-trigger-width)]"
 							/>
 						</section>
+					)}
 
-						{/* ── Server scope selector ──────────────────────── */}
-						{selectedVirtualKey && (
-							<section className="flex flex-col gap-2 transition-[opacity,transform] duration-200 ease-out motion-reduce:transition-none">
-								<div className="flex items-center gap-2 text-sm font-medium">
-									<span>Server access</span>
+					{/* ── Server scope selector ──────────────────────── */}
+					{usesVirtualKey && selectedVirtualKey && (
+						<section className="flex flex-col gap-2 transition-[opacity,transform] duration-200 ease-out motion-reduce:transition-none">
+							<div className="flex items-center gap-2 text-sm font-medium">
+								<span>{t("usageGuide.serverAccess")}</span>
+							</div>
+							<div className="grid gap-2 sm:grid-cols-2">
+								<button
+									type="button"
+									onClick={() => setUrlState({ scope: "all", servers: [] })}
+									className={cn(
+										"flex items-center gap-2 rounded-sm border px-3 py-2 h-9 text-left text-sm transition-[background-color,border-color,transform] duration-150 ease-out hover:bg-accent active:scale-[0.99]",
+										serverScope === "all" && "border-primary bg-primary/5",
+									)}
+									data-testid="mcp-usage-guide-server-scope-all"
+								>
+									<Globe2 className="text-muted-foreground size-4" />
+									<span className="font-medium">{t("usageGuide.allServers")}</span>
+									{serverScope === "all" && <Check className="ml-auto size-4 text-green-600" />}
+								</button>
+								<button
+									type="button"
+									onClick={() => setUrlState({ scope: "selected" })}
+									className={cn(
+										"flex items-center gap-2 rounded-sm border px-3 py-2 h-9 text-left text-sm transition-[background-color,border-color,transform] duration-150 ease-out hover:bg-accent active:scale-[0.99]",
+										serverScope === "selected" && "border-primary bg-primary/5",
+									)}
+									data-testid="mcp-usage-guide-server-scope-selected"
+								>
+									<Server className="text-muted-foreground size-4" />
+									<span className="font-medium">{t("usageGuide.selectedServers")}</span>
+									{serverScope === "selected" && <Check className="ml-auto size-4 text-green-600" />}
+								</button>
+							</div>
+
+							{serverScope === "selected" && (
+								<div className="transition-[opacity,transform] duration-200 ease-out motion-reduce:transition-none">
+									<MultiSelect
+										options={serverOptions}
+										defaultValue={urlState.servers}
+										resetOnDefaultValueChange
+										onValueChange={(ids) => setUrlState({ servers: ids })}
+										placeholder={isFetchingMCPClients ? t("usageGuide.loadingAllowedServers") : t("usageGuide.selectAllowedServers")}
+										emptyIndicator={t("usageGuide.noAllowedServers")}
+										maxCount={3}
+										className="border-input text-foreground hover:bg-accent hover:text-accent-foreground h-8 rounded-sm bg-transparent font-normal"
+										popoverClassName="w-[var(--radix-popover-trigger-width)]"
+										data-testid="mcp-usage-guide-server-select"
+									/>
 								</div>
-								<div className="grid gap-2 sm:grid-cols-2">
-									<button
-										type="button"
-										onClick={() => setUrlState({ scope: "all", servers: [] })}
-										className={cn(
-											"flex items-center gap-2 rounded-sm border px-3 py-2 h-9 text-left text-sm transition-[background-color,border-color,transform] duration-150 ease-out hover:bg-accent active:scale-[0.99]",
-											serverScope === "all" && "border-primary bg-primary/5",
-										)}
-										data-testid="mcp-usage-guide-server-scope-all"
-									>
-										<Globe2 className="text-muted-foreground size-4" />
-										<span className="font-medium">All servers</span>
-										{serverScope === "all" && <Check className="ml-auto size-4 text-green-600" />}
-									</button>
-									<button
-										type="button"
-										onClick={() => setUrlState({ scope: "selected" })}
-										className={cn(
-											"flex items-center gap-2 rounded-sm border px-3 py-2 h-9 text-left text-sm transition-[background-color,border-color,transform] duration-150 ease-out hover:bg-accent active:scale-[0.99]",
-											serverScope === "selected" && "border-primary bg-primary/5",
-										)}
-										data-testid="mcp-usage-guide-server-scope-selected"
-									>
-										<Server className="text-muted-foreground size-4" />
-										<span className="font-medium">Selected servers</span>
-										{serverScope === "selected" && <Check className="ml-auto size-4 text-green-600" />}
-									</button>
-								</div>
+							)}
+						</section>
+					)}
 
-								{serverScope === "selected" && (
-									<div className="transition-[opacity,transform] duration-200 ease-out motion-reduce:transition-none">
-										<MultiSelect
-											options={serverOptions}
-											defaultValue={urlState.servers}
-											resetOnDefaultValueChange
-											onValueChange={(ids) => setUrlState({ servers: ids })}
-											placeholder={isFetchingMCPClients ? "Loading allowed servers..." : "Select allowed MCP servers"}
-											emptyIndicator="No allowed MCP servers found."
-											maxCount={3}
-											className="border-input text-foreground hover:bg-accent hover:text-accent-foreground h-8 rounded-sm bg-transparent font-normal"
-											popoverClassName="w-[var(--radix-popover-trigger-width)]"
-											data-testid="mcp-usage-guide-server-select"
-										/>
-									</div>
-								)}
-							</section>
-						)}
+					{/* ── Platform selector ───────────────────────────── */}
+					{canGenerateCommand && activeHarness.usesPlatform && (
+						<section className="flex flex-col gap-2 transition-[opacity,transform] duration-200 ease-out motion-reduce:transition-none">
+							<div className="flex items-center gap-2 text-sm font-medium">
+								<span>{t("usageGuide.platform")}</span>
+							</div>
+							<PlatformSelect platform={platform} onPlatformChange={(value) => setUrlState({ platform: value })} />
+						</section>
+					)}
 
-						{/* ── Platform selector ───────────────────────────── */}
-						{selectedVirtualKey && activeHarness.usesPlatform && (
-							<section className="flex flex-col gap-2 transition-[opacity,transform] duration-200 ease-out motion-reduce:transition-none">
-								<div className="flex items-center gap-2 text-sm font-medium">
-									<span>Platform</span>
-								</div>
-								<PlatformSelect platform={platform} onPlatformChange={(value) => setUrlState({ platform: value })} />
-							</section>
-						)}
-
-						{/* ── Active harness install panel ────────────────── */}
-						<activeHarness.Install
-							canGenerateCommand={canGenerateCommand}
-							clientConfig={bifrostConfig?.client_config}
-							platform={platform}
-							selectedServers={selectedServers}
-							serverScope={serverScope}
-							virtualKey={selectedVirtualKey}
-						/>
-					</div>
-				</SheetContent>
-			</Sheet>
-		</>
+					{/* ── Active harness install panel ────────────────── */}
+					<activeHarness.Install
+						canGenerateCommand={canGenerateCommand}
+						clientConfig={bifrostConfig?.client_config}
+						emptyMessage={emptyMessage}
+						headers={headers}
+						platform={platform}
+						selectedServers={usesVirtualKey ? selectedServers : []}
+						serverScope={usesVirtualKey ? serverScope : "all"}
+					/>
+				</div>
+			</SheetContent>
+		</Sheet>
 	);
 }

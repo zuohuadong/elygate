@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import { withBasePath } from '../lib/base-path';
 	import { getAppLogo, getAppName, getShortName, resolveBranding } from '../lib/branding';
 	import { requestJson, type JsonRecord } from '../lib/api';
 
@@ -140,7 +141,7 @@
 <svelte:head><meta name="description" content="员工密钥与用量自助门户" /></svelte:head>
 
 <main>
-	<header class="topbar"><a class="brand" href="/employee">{#if logo}<img src={logo} alt="" />{:else}<span>{shortName.slice(0, 1)}</span>{/if}<div><strong>{appName}</strong><small>员工门户</small></div></a>{#if employee}<div class="identity"><div><strong>{String(employee.name ?? '')}</strong><small>@{String(employee.username ?? '')}</small></div><button type="button" onclick={() => void logout()}>退出</button></div>{/if}</header>
+	<header class="topbar"><a class="brand" href={withBasePath('/employee')}>{#if logo}<img src={logo} alt="" />{:else}<span>{shortName.slice(0, 1)}</span>{/if}<div><strong>{appName}</strong><small>员工门户</small></div></a>{#if employee}<div class="identity"><div><strong>{String(employee.name ?? '')}</strong><small>@{String(employee.username ?? '')}</small></div><button type="button" onclick={() => void logout()}>退出</button></div>{/if}</header>
 
 	{#if loading}
 		<section class="center-state"><div class="spinner"></div><p>正在验证登录状态…</p></section>
@@ -153,7 +154,7 @@
 			<header class="workspace-heading"><div><p class="eyebrow">MY USAGE</p><h1>你好，{String(employee.name ?? '')}</h1><p>{String(employee.department ?? '')}{employee.job_title ? ` · ${String(employee.job_title)}` : ''}</p></div><label>统计周期<select bind:value={period} onchange={() => void changePeriod()}><option value="1h">最近 1 小时</option><option value="24h">最近 24 小时</option><option value="7d">最近 7 天</option><option value="30d">最近 30 天</option></select></label></header>
 			{#if error}<div class="notice error" role="alert">{error}</div>{/if}
 			<section class="metrics"><article><small>请求数</small><strong>{number(metric('total_requests'))}</strong></article><article><small>Token</small><strong>{number(metric('total_tokens'))}</strong></article><article><small>费用</small><strong>{cost()}</strong></article><article><small>成功率</small><strong>{number(metric('success_rate'), 2)}{metric('success_rate') === null ? '' : '%'}</strong></article></section>
-			<section class="key-section"><header><div><p class="eyebrow">API ACCESS</p><h2>我的专属 Key</h2></div><span>{keys.length} 个</span></header><div class="key-list">{#each keys as key (String(key.id ?? ''))}<article><div><strong>{String(key.name ?? '未命名 Key')}</strong><span class:active={key.is_active === true}>{key.is_active === true ? '可用' : '已停用'}</span></div><code>{String(key.masked_value ?? '')}</code><p>{String(key.description ?? '由管理员分配，变更请联系管理员。')}</p></article>{:else}<div class="empty">管理员尚未分配专属 Key。</div>{/each}</div></section>
+			<section class="key-section"><header><div><p class="eyebrow">API ACCESS</p><h2>我的专属 Key</h2></div><span>{keys.length} 个</span></header><div class="key-list">{#each keys as key (String(key.id ?? ''))}<article><div><strong>{String(key.name ?? '未命名 Key')}</strong><span class={{ active: key.is_active === true }}>{key.is_active === true ? '可用' : '已停用'}</span></div><code>{String(key.masked_value ?? '')}</code><p>{String(key.description ?? '由管理员分配，变更请联系管理员。')}</p></article>{:else}<div class="empty">管理员尚未分配专属 Key。</div>{/each}</div></section>
 		</section>
 	{/if}
 </main>

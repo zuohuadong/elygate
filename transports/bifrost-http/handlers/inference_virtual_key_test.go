@@ -9,8 +9,9 @@ import (
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/maximhq/bifrost/framework/livestore/livestoretest"
 	"github.com/maximhq/bifrost/plugins/governance"
-	"github.com/maximhq/bifrost/transports/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
@@ -32,27 +33,51 @@ func (a *virtualKeyHTTPTestAccount) GetConfigForProvider(schemas.ModelProvider) 
 	return nil, errors.New("provider config must not be selected for a rejected virtual key")
 }
 
+func (a *virtualKeyHTTPTestAccount) GetConfiguredMCPClients() ([]string, error) {
+	return nil, nil
+}
+
+func (a *virtualKeyHTTPTestAccount) GetConfigForMCPClient(string) (*schemas.MCPClientConfig, error) {
+	return nil, errors.New("MCP client config must not be selected for a rejected virtual key")
+}
+
+func (a *virtualKeyHTTPTestAccount) GetConfigForMCPClientByName(string) (*schemas.MCPClientConfig, error) {
+	return nil, errors.New("MCP client config must not be selected for a rejected virtual key")
+}
+
+func (a *virtualKeyHTTPTestAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, error) {
+	return nil, errors.New("agent config must not be selected")
+}
+
+func (a *virtualKeyHTTPTestAccount) GetConfiguredAgents() ([]string, error) { return nil, nil }
+
+func (a *virtualKeyHTTPTestAccount) GetConfigForRelay(string) (*schemas.RelayConfig, error) {
+	return nil, errors.New("relay config must not be selected")
+}
+
+func (a *virtualKeyHTTPTestAccount) GetConfiguredRelays() ([]string, error) { return nil, nil }
+
 func TestChatCompletionRejectsForgedVirtualKeyBeforeProviderSelection(t *testing.T) {
 	account := &virtualKeyHTTPTestAccount{}
 	logger := governance.NewMockLogger()
+	live := livestoretest.WithClientSettings(t, configstore.ClientConfig{EnforceAuthOnInference: false})
 	store, err := governance.NewLocalGovernanceStore(
 		t.Context(),
 		logger,
 		nil,
-		&configstore.GovernanceConfig{},
+		live,
 		nil,
 	)
 	require.NoError(t, err)
-	vkMandatory := false
 	plugin, err := governance.InitFromStore(
 		t.Context(),
-		&governance.Config{IsVkMandatory: &vkMandatory},
+		&governance.Config{},
 		logger,
 		store,
 		nil,
 		nil,
 		nil,
-		nil,
+		live,
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
@@ -80,7 +105,9 @@ func TestChatCompletionRejectsForgedVirtualKeyBeforeProviderSelection(t *testing
 		t.Run(tc.name, func(t *testing.T) {
 			r := router.New()
 			config := &lib.Config{ClientConfig: &configstore.ClientConfig{AllowDirectKeys: true}}
-			NewInferenceHandler(client, config).RegisterRoutes(r, VirtualKeyValidationMiddleware(store))
+			inferenceHandler, err := NewInferenceHandler(nil, client, config)
+			require.NoError(t, err)
+			inferenceHandler.RegisterRoutes(r, VirtualKeyValidationMiddleware(store))
 
 			ctx := &fasthttp.RequestCtx{}
 			ctx.Request.Header.SetMethod(fasthttp.MethodPost)
