@@ -106,7 +106,7 @@
 	<div class="workspace" aria-busy={isLoading}>
 		<nav aria-label={i18n.t('elygate.connectors')}>
 			{#each connectors as connector (connector.id)}
-				<button type="button" class:is-active={selectedId === connector.id} disabled={!connector.available} onclick={() => selectConnector(connector.id)}><span class="connector-icon">{connector.label.slice(0, 2).toUpperCase()}</span><span><strong>{connector.label}</strong><small>{connectorDescription(connector)}</small></span>{#if !connector.available}<em>{i18n.t('elygate.comingSoon')}</em>{:else if plugins.some((plugin) => (plugin.name === connector.pluginName || plugin.actualName === connector.pluginName) && plugin.enabled)}<em class="active">{i18n.t('elygate.enabled')}</em>{/if}</button>
+				<button type="button" class={{ "is-active": selectedId === connector.id }} disabled={!connector.available} onclick={() => selectConnector(connector.id)}><span class="connector-icon">{connector.label.slice(0, 2).toUpperCase()}</span><span><strong>{connector.label}</strong><small>{connectorDescription(connector)}</small></span>{#if !connector.available}<em>{i18n.t('elygate.comingSoon')}</em>{:else if plugins.some((plugin) => (plugin.name === connector.pluginName || plugin.actualName === connector.pluginName) && plugin.enabled)}<em class="active">{i18n.t('elygate.enabled')}</em>{/if}</button>
 			{/each}
 		</nav>
 		<main>

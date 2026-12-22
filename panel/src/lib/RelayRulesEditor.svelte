@@ -55,7 +55,7 @@
 	<section aria-labelledby={`${uid}-routes`}>
 		<div class="section-heading"><h3 id={`${uid}-routes`}>{text('路由（首个匹配优先）', 'Routes (first match wins)')}</h3><Button variant="outline" type="button" onclick={addRoute}><Plus size={16} aria-hidden="true" />{text('添加路由', 'Add route')}</Button></div>
 		{#each draft.routes as route, index (route.key)}
-			{@const prefix = `routes.${index}`}
+			{const prefix = $derived(`routes.${index}`)}
 			<article class="route" aria-label={text(`路由 ${index + 1}`, `Route ${index + 1}`)}>
 				<header><strong>{text(`路由 ${index + 1}`, `Route ${index + 1}`)}</strong><div class="route-actions">
 					<Button variant="ghost" size="icon" type="button" title={text('上移', 'Move up')} aria-label={text(`上移路由 ${index + 1}`, `Move route ${index + 1} up`)} disabled={index === 0} onclick={() => moveRoute(index, -1)}><ArrowUp size={16} aria-hidden="true" /></Button>
@@ -74,7 +74,7 @@
 				<div class="header-matchers">
 					<div class="section-heading"><h4>{text('请求头条件', 'Header conditions')}</h4><Button variant="ghost" type="button" onclick={() => addHeader(index)}><Plus size={16} aria-hidden="true" />{text('添加条件', 'Add condition')}</Button></div>
 					{#each route.headers as header, headerIndex (header.key)}
-						{@const headerPrefix = `${prefix}.headers.${headerIndex}`}
+						{const headerPrefix = $derived(`${prefix}.headers.${headerIndex}`)}
 						<div class="header-row">
 							<label>{text('请求头名称', 'Header name')}<input bind:value={header.name} data-rule-field={`${headerPrefix}.name`} aria-invalid={invalid(`${headerPrefix}.name`)} aria-describedby={invalid(`${headerPrefix}.name`) ? `${uid}-header-name-${index}-${headerIndex}` : undefined} />{#if invalid(`${headerPrefix}.name`) && issue}<span id={`${uid}-header-name-${index}-${headerIndex}`} class="field-error">{relayRuleMessage(issue, locale)}</span>{/if}</label>
 							<label>{text('值模式', 'Value pattern')}<input bind:value={header.glob} data-rule-field={`${headerPrefix}.glob`} aria-invalid={invalid(`${headerPrefix}.glob`)} aria-describedby={invalid(`${headerPrefix}.glob`) ? `${uid}-header-glob-${index}-${headerIndex}` : undefined} />{#if invalid(`${headerPrefix}.glob`) && issue}<span id={`${uid}-header-glob-${index}-${headerIndex}`} class="field-error">{relayRuleMessage(issue, locale)}</span>{/if}</label>

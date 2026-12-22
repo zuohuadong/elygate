@@ -312,16 +312,16 @@
 		</form>
 	</section>
 
-	<section class="table-wrap" class:loading={isLoading}>
+	<section class={["table-wrap", { loading: isLoading }]}>
 		<table>
 			<thead><tr><th>{text('范围', 'Scope')}</th><th>{text('目标', 'Target')}</th><th>{text('状态', 'Status')}</th><th>{text('原因', 'Reason')}</th><th>{text('过期时间', 'Expires')}</th><th>{text('更新时间', 'Updated')}</th><th>{text('操作', 'Actions')}</th></tr></thead>
 			<tbody>
 				{#each switches as rule (keyOf(rule))}
-					{@const key = keyOf(rule)}
-					<tr class:disabled-row={!rule.enabled}>
+					{const key = $derived(keyOf(rule))}
+					<tr class={{ "disabled-row": !rule.enabled }}>
 						<td><span class="badge">{scopeLabel(rule.scope)}</span></td>
 						<td><code>{rule.target}</code></td>
-						<td><button class:enabled={rule.enabled} class="status-button" type="button" disabled={busyKey === key || isSaving} onclick={() => void toggle(rule)}>{rule.enabled ? text('已启用', 'Enabled') : text('已停用', 'Disabled')}</button></td>
+						<td><button class={["status-button", { enabled: rule.enabled }]} type="button" disabled={busyKey === key || isSaving} onclick={() => void toggle(rule)}>{rule.enabled ? text('已启用', 'Enabled') : text('已停用', 'Disabled')}</button></td>
 						<td class="reason">{rule.reason || '—'}</td>
 						<td>{dateLabel(rule.expires_at)}</td>
 						<td>{dateLabel(rule.updated_at, '—')}</td>
@@ -360,12 +360,12 @@
 		{/if}
 	</section>
 
-	<section class="table-wrap" class:loading={isLoading}>
+	<section class={["table-wrap", { loading: isLoading }]}>
 		<table>
 			<thead><tr><th>{text('MCP client', 'MCP client')}</th><th>{text('工具', 'Tool')}</th><th>{text('状态', 'Status')}</th><th>{text('过期时间', 'Expires')}</th><th>{text('原因', 'Reason')}</th><th>{text('操作', 'Actions')}</th></tr></thead>
 			<tbody>
 				{#each approvals as approval (approval.id)}
-					<tr class:disabled-row={approval.status !== 'active'}>
+					<tr class={{ "disabled-row": approval.status !== 'active' }}>
 						<td><code>{approval.client_name}</code></td>
 						<td><code>{approval.tool_name}</code></td>
 						<td><span class="badge">{approval.status === 'active' ? text('有效', 'Active') : approval.status === 'revoked' ? text('已撤销', 'Revoked') : text('已过期', 'Expired')}</span></td>

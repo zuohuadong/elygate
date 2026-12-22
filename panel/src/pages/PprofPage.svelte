@@ -124,8 +124,8 @@
 		<div class="section-heading">
 			<h2>{i18n.t('elygate.allocations')}</h2>
 			<div class="segmented">
-				<button type="button" class:is-active={allocationMode === 'inuse'} onclick={() => (allocationMode = 'inuse')}>{i18n.t('elygate.liveMemory')}</button>
-				<button type="button" class:is-active={allocationMode === 'cumulative'} onclick={() => (allocationMode = 'cumulative')}>{i18n.t('elygate.cumulative')}</button>
+				<button type="button" class={{ "is-active": allocationMode === 'inuse' }} onclick={() => (allocationMode = 'inuse')}>{i18n.t('elygate.liveMemory')}</button>
+				<button type="button" class={{ "is-active": allocationMode === 'cumulative' }} onclick={() => (allocationMode = 'cumulative')}>{i18n.t('elygate.cumulative')}</button>
 			</div>
 		</div>
 		<div class="table-wrap"><table><thead><tr><th>{i18n.t('elygate.function')}</th><th>{i18n.t('elygate.file')}</th><th>{i18n.t('elygate.bytes')}</th><th>{i18n.t('elygate.count')}</th></tr></thead><tbody>

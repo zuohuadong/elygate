@@ -228,7 +228,7 @@
 				<legend>{i18n.t('elygate.agentHarness')}</legend>
 				<div class="harness-grid">
 					{#each harnesses as item (item.id)}
-						<button type="button" class:is-active={harness === item.id} onclick={() => (harness = item.id)}>{item.label}</button>
+						<button type="button" class={{ "is-active": harness === item.id }} onclick={() => (harness = item.id)}>{item.label}</button>
 					{/each}
 				</div>
 			</fieldset>

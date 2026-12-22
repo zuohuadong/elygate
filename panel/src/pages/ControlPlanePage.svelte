@@ -791,7 +791,7 @@
 				{#if loading}<p class="muted">{text('加载中…', 'Loading…')}</p>{:else if projects.length === 0}<p class="muted">{text('暂无项目', 'No projects yet')}</p>{:else}
 					<div class="table-wrap"><table><thead><tr>{#each activeTab.columns as column (column.key)}<th>{column.label}</th>{/each}<th></th></tr></thead><tbody>
 						{#each projects as project (project.id)}
-							<tr class:selected={project.id === selectedProject}><td>{projectLabel(project.name)}</td><td>{organizationLabel(project.organization_id)}</td><td>{statusLabel(project.status)}</td><td><button type="button" class="link" onclick={() => selectProject(project.id)}>{text('设为当前项目', 'Set as current project')}</button></td></tr>
+							<tr class={{ selected: project.id === selectedProject }}><td>{projectLabel(project.name)}</td><td>{organizationLabel(project.organization_id)}</td><td>{statusLabel(project.status)}</td><td><button type="button" class="link" onclick={() => selectProject(project.id)}>{text('设为当前项目', 'Set as current project')}</button></td></tr>
 						{/each}
 					</tbody></table></div>
 				{/if}
@@ -820,7 +820,7 @@
 				{#if applications.length === 0}<p class="muted">{text('当前项目暂无应用', 'No applications in this project')}</p>{:else}
 					<div class="table-wrap"><table><thead><tr>{#each activeTab.columns as column (column.key)}<th>{column.label}</th>{/each}<th></th></tr></thead><tbody>
 						{#each applications as application (application.id)}
-							<tr class:selected={application.id === selectedApplication}><td>{application.name}</td><td>{environmentLabel(application.environment)}</td><td>{statusLabel(application.status)}</td><td><button type="button" class="link" onclick={() => selectApplication(application.id)}>{text('设为当前应用', 'Set as current application')}</button></td></tr>
+							<tr class={{ selected: application.id === selectedApplication }}><td>{application.name}</td><td>{environmentLabel(application.environment)}</td><td>{statusLabel(application.status)}</td><td><button type="button" class="link" onclick={() => selectApplication(application.id)}>{text('设为当前应用', 'Set as current application')}</button></td></tr>
 						{/each}
 					</tbody></table></div>
 				{/if}

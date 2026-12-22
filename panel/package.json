@@ -15,8 +15,8 @@
   },
   "dependencies": {
     "@lucide/svelte": "1.88.0",
-    "@svadmin/core": "0.89.0",
-    "@svadmin/ui": "0.148.1",
+    "@svadmin/core": "0.93.0",
+    "@svadmin/ui": "0.153.0",
     "@tanstack/svelte-query": "^6.4.5",
     "highlight.js": "^11.12.0",
     "isomorphic-dompurify": "^4.7.0",
@@ -25,13 +25,13 @@
     "yaml": "2.9.1"
   },
   "devDependencies": {
-    "@sveltejs/vite-plugin-svelte": "^7.3.1",
-    "@tailwindcss/vite": "^4.3.3",
+    "@sveltejs/vite-plugin-svelte": "^7.4.0",
+    "@tailwindcss/vite": "^4.3.5",
     "@types/papaparse": "5.5.2",
-    "svelte": "^5.59.1",
-    "svelte-check": "^4.7.7",
-    "tailwindcss": "^4.3.3",
+    "svelte": "^5.63.0",
+    "svelte-check": "^4.8.2",
+    "tailwindcss": "^4.3.5",
     "typescript": "^6.0.3",
-    "vite": "^8.3.5"
+    "vite": "^8.4.5"
   }
 }

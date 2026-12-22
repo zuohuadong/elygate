@@ -195,13 +195,13 @@
 		} finally { if (sequence === editorSeq) isReading = false; }
 	}
 	function closeModal(): void { if (!isSaving && !isPreviewing) { editorSeq += 1; importOpen = false; modal = modal === 'preview' && previewReturnToEditor ? 'editor' : null; error = ''; } }
-	function showModal(dialog: HTMLDialogElement): { destroy: () => void } {
+	function showModal(dialog: HTMLDialogElement): () => void {
 		const returnFocus = modalOpener;
 		dialog.showModal();
-		return { destroy: () => {
+		return () => {
 			dialog.close();
 			if (returnFocus instanceof HTMLElement && returnFocus.isConnected) returnFocus.focus();
-		} };
+		};
 	}
 	function containTab(event: KeyboardEvent): void {
 		if (event.key !== 'Tab') return;
@@ -333,7 +333,7 @@
 </ContentPageShell>
 
 {#if modal === 'editor'}
-		<dialog class="modal" aria-labelledby="relay-editor-title" use:showModal onkeydown={containTab} oncancel={(event) => { event.preventDefault(); closeModal(); }}>
+		<dialog class="modal" aria-labelledby="relay-editor-title" {@attach showModal} onkeydown={containTab} oncancel={(event) => { event.preventDefault(); closeModal(); }}>
 			<header><h2 id="relay-editor-title">{editingName ? text('编辑 Relay 端点', 'Edit relay endpoint') : text('新建 Relay 端点', 'New relay endpoint')}</h2><Button variant="ghost" size="icon" type="button" title={i18n.t('elygate.close')} aria-label={i18n.t('elygate.close')} disabled={isSaving} onclick={closeModal}><X size={18} aria-hidden="true" /></Button></header>
 			{#if error}<div class="notice error" role="alert">{error}</div>{/if}
 			<form onsubmit={submit} bind:this={editorForm} novalidate><fieldset disabled={isSaving}>
@@ -356,8 +356,8 @@
 						{#each headerPresets as preset (preset.id)}
 							<button
 								type="button"
-								class="disguise-pill"
-								class:selected={modalHeaderDetection.presetId === preset.id || (modalHeaderDetection.presetId === 'codex' && preset.id === 'codex' && !modalHeaderDetection.exactValueMatch)}
+								class={["disguise-pill", { selected: modalHeaderDetection.presetId === preset.id || (modalHeaderDetection.presetId === 'codex' && preset.id === 'codex' && !modalHeaderDetection.exactValueMatch) }]}
+								
 								title={i18n.locale === 'zh-CN' ? preset.description_zh : preset.description_en}
 								onclick={() => applyDisguisePreset(preset)}
 							>{preset.name}</button>
@@ -377,7 +377,7 @@
 {/if}
 
 {#if modal === 'preview'}
-		<dialog class="modal preview-modal" aria-labelledby="relay-preview-title" use:showModal onkeydown={containTab} oncancel={(event) => { event.preventDefault(); closeModal(); }}>
+		<dialog class="modal preview-modal" aria-labelledby="relay-preview-title" {@attach showModal} onkeydown={containTab} oncancel={(event) => { event.preventDefault(); closeModal(); }}>
 			<header><div><h2 id="relay-preview-title">{text('用量与计费预览', 'Usage and billing preview')}</h2><p>{text('这是本地配置预览，不会向上游发送请求。', 'This is a local config preview; no upstream request is sent.')}</p></div><button type="button" onclick={closeModal}>{i18n.t('elygate.close')}</button></header>
 			{#if error}<div class="notice error" role="alert">{error}</div>{/if}
 			<fieldset disabled={isPreviewing}><div class="grid-two"><label>{text('方法', 'Method')}<select bind:value={previewDraft.method}>{#each ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD'] as method}<option value={method}>{method}</option>{/each}</select></label><label>{text('状态码', 'Status code')}<input type="number" min="100" max="599" bind:value={previewDraft.statusCode} /></label></div>

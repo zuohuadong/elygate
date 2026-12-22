@@ -177,9 +177,9 @@
 			<!-- svelte-ignore a11y_no_noninteractive_tabindex (横向溢出的表格需要键盘滚动焦点。) -->
 			<div class="table-wrap" role="region" aria-label={text('预算告警明细', 'Budget alert details')} tabindex="0"><table><thead><tr><th>{text('时间', 'Triggered')}</th><th>{text('范围', 'Scope')}</th><th>{text('周期', 'Window')}</th><th>{text('阈值', 'Threshold')}</th><th>{text('用量 / 限额', 'Usage / limit')}</th><th>{text('确认状态', 'Acknowledgement')}</th><th>{text('处理状态', 'Resolution')}</th></tr></thead><tbody>
 				{#each alerts as alert (alert.id)}
-					{@const uncertain = uncertainIDs.includes(alert.id)}
-					{@const action = alert.acknowledged ? text('撤销确认', 'Undo acknowledgement') : text('确认告警', 'Acknowledge alert')}
-					{@const resolutionAction = alert.resolved ? text('重新打开告警', 'Reopen alert') : text('标记处理完成', 'Resolve alert')}
+					{const uncertain = $derived(uncertainIDs.includes(alert.id))}
+					{const action = $derived(alert.acknowledged ? text('撤销确认', 'Undo acknowledgement') : text('确认告警', 'Acknowledge alert'))}
+					{const resolutionAction = $derived(alert.resolved ? text('重新打开告警', 'Reopen alert') : text('标记处理完成', 'Resolve alert'))}
 					<tr>
 						<td>{date(alert.triggered_at)}</td>
 						<td>{alert.scope_type === 'project' ? text('项目', 'Project') : text('应用', 'Application')} <code>{alert.scope_id}</code></td>

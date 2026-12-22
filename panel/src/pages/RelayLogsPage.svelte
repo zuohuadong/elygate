@@ -149,7 +149,7 @@
 		finally { if (sequence === detailSeq) detailLoading = false; }
 	}
 	function closeDetail(): void { detailSeq += 1; selected = null; detailLoading = false; detailError = ''; }
-	function showModal(dialog: HTMLDialogElement): { destroy: () => void } { dialog.showModal(); return { destroy: () => dialog.close() }; }
+	function showModal(dialog: HTMLDialogElement): () => void { dialog.showModal(); return () => dialog.close(); }
 	function toggle(id: string, checked: boolean): void { selectedIds = checked ? [...new Set([...selectedIds, id])] : selectedIds.filter((item) => item !== id); }
 	async function deleteSelected(): Promise<void> {
 		if (isMutating || !selectedIds.length || !(await confirmAction({ message: text('确认删除选中的 Relay 日志？', 'Delete selected relay logs?'), variant: 'danger' }))) return;
@@ -210,7 +210,7 @@
 	<footer class="pagination"><span>{formatPagination(page, totalPages, total, i18n.locale)}</span><div><button type="button" disabled={page <= 1 || isLoading} onclick={() => movePage(page - 1)}>{i18n.t('elygate.previous')}</button><button type="button" disabled={page >= totalPages || isLoading} onclick={() => movePage(page + 1)}>{i18n.t('elygate.next')}</button></div></footer>
 </ContentPageShell>
 {#if exportSnapshot}<RelayLogExport snapshot={exportSnapshot} onclose={() => exportSnapshot = null} />{/if}
-{#if selected}<dialog class="modal" aria-labelledby="relay-log-detail" use:showModal oncancel={(event) => { event.preventDefault(); closeDetail(); }}><header><h2 id="relay-log-detail">{text('Relay 日志详情', 'Relay log details')}</h2><Button variant="ghost" size="icon" type="button" title={i18n.t('elygate.close')} aria-label={i18n.t('elygate.close')} onclick={closeDetail}><X size={18} aria-hidden="true" /></Button></header>{#if detailError}<p role="alert">{detailError}</p>{:else if detailLoading}<p role="status">{i18n.t('elygate.loading')}</p>{:else}<pre>{prettyJson(selected, '{}')}</pre>{/if}</dialog>{/if}
+{#if selected}<dialog class="modal" aria-labelledby="relay-log-detail" {@attach showModal} oncancel={(event) => { event.preventDefault(); closeDetail(); }}><header><h2 id="relay-log-detail">{text('Relay 日志详情', 'Relay log details')}</h2><Button variant="ghost" size="icon" type="button" title={i18n.t('elygate.close')} aria-label={i18n.t('elygate.close')} onclick={closeDetail}><X size={18} aria-hidden="true" /></Button></header>{#if detailError}<p role="alert">{detailError}</p>{:else if detailLoading}<p role="status">{i18n.t('elygate.loading')}</p>{:else}<pre>{prettyJson(selected, '{}')}</pre>{/if}</dialog>{/if}
 
 <style>
 	.heading-actions, footer, .pagination, .pagination div { align-items: center; display: flex; gap: .5rem; } .heading-actions { justify-content: end; margin-bottom: 1rem; flex-wrap: wrap; }

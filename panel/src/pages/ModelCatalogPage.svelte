@@ -263,8 +263,8 @@
 	{#if notice}<div class="notice success" role="status">{notice}</div>{/if}
 
 	<nav class="tabs" aria-label={i18n.t('elygate.modelCatalog')}>
-		<button type="button" class:is-active={tab === 'overview'} onclick={() => void switchTab('overview')}>{i18n.t('elygate.providerOverview')}</button>
-		<button type="button" class:is-active={tab === 'models'} onclick={() => void switchTab('models')}>{i18n.t('elygate.modelAttributes')}</button>
+		<button type="button" class={{ "is-active": tab === 'overview' }} onclick={() => void switchTab('overview')}>{i18n.t('elygate.providerOverview')}</button>
+		<button type="button" class={{ "is-active": tab === 'models' }} onclick={() => void switchTab('models')}>{i18n.t('elygate.modelAttributes')}</button>
 	</nav>
 
 	{#if tab === 'overview'}

@@ -116,7 +116,7 @@
 			</label>
 			<nav aria-label={i18n.locale === 'zh-CN' ? '内置文档' : 'Built-in documentation'}>
 				{#each filteredDocs as doc (doc.slug)}
-					<button class:active={selectedDoc.slug === doc.slug} type="button" onclick={() => (selectedSlug = doc.slug)}>
+					<button class={{ active: selectedDoc.slug === doc.slug }} type="button" onclick={() => (selectedSlug = doc.slug)}>
 						<small>{doc.category}</small><strong>{doc.title}</strong><span>{doc.description}</span>
 					</button>
 				{:else}
