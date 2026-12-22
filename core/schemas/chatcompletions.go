@@ -17,6 +17,7 @@ import (
 
 // BifrostChatRequest is the request struct for chat completion requests
 type BifrostChatRequest struct {
+	SafeguardStage int             `json:"-"` // Internal review request. Never execute tools.
 	Provider       ModelProvider   `json:"provider"`
 	Model          string          `json:"model"`
 	Input          []ChatMessage   `json:"input,omitempty"`
@@ -367,6 +368,8 @@ type ChatReasoning struct {
 	Type      *string `json:"type,omitempty"`       // Anthropic thinking.type: "between_tools" (no up-front thinking); independent of effort
 	Mode      *string `json:"mode,omitempty"`       // OpenAI reasoning.mode: "standard" | "pro" (Responses API only; routes OpenAI/Azure chat through Responses)
 	Summary   *string `json:"summary,omitempty"`    // OpenAI reasoning.summary: "auto" | "concise" | "detailed" (sent when chat is served by the Responses API)
+
+	BlockBinding *ReasoningBlockBinding `json:"block_binding,omitempty"` // Anthropic thinking.block_binding; sent only to hosts that take it
 }
 
 // ChatPrediction represents predicted output content for the model to reference (OpenAI only).
@@ -706,7 +709,7 @@ type ToolFunctionParameters struct {
 	Type                 string                      `json:"type"`                           // Type of the parameters
 	Description          *string                     `json:"description,omitempty"`          // Description of the parameters
 	Properties           *OrderedMap                 `json:"properties"`                     // Parameter properties - always include even if empty (required by JSON Schema and some providers like OpenAI)
-	Required             []string                    `json:"required,omitempty"`             // Required parameter names
+	Required             []string                    `json:"required,omitzero"`              // Required parameter names; nil is omitted, [] is kept for strict zero-argument tools
 	AdditionalProperties *AdditionalPropertiesStruct `json:"additionalProperties,omitempty"` // Whether to allow additional properties
 	Enum                 []string                    `json:"enum,omitempty"`                 // Enum values for the parameters
 
@@ -1933,6 +1936,8 @@ type ChatAssistantMessageToolCall struct {
 	Custom       *ChatAssistantMessageToolCallCustom  `json:"custom,omitempty"` // set for type "custom"; Function is then omitted on the wire
 	ExtraContent json.RawMessage                      `json:"extra_content,omitempty"`
 	CacheControl *CacheControl                        `json:"cache_control,omitempty"` // Anthropic-family cache breakpoint on the tool_use block
+
+	ThoughtSignature *string `json:"thoughtSignature,omitempty"` // Databricks' wire field for a Gemini signature; Bifrost carries it in ID after "_ts_"
 }
 
 // customToolCallWire encodes a tool call without its function object when it is a custom call.
@@ -1987,10 +1992,12 @@ type ChatAudioMessageAudio struct {
 // IMPORTANT: Only one of TextCompletionResponseChoice, NonStreamResponseChoice or StreamResponseChoice
 // should be non-nil at a time.
 type BifrostResponseChoice struct {
-	Index                int              `json:"index"`
-	FinishReason         *string          `json:"finish_reason"`
-	LogProbs             *BifrostLogProbs `json:"logprobs"`
-	ContentFilterResults json.RawMessage  `json:"content_filter_results,omitempty"` // Azure content-filter annotations for this choice, passed through untouched
+	Index                int                   `json:"index"`
+	FinishReason         *string               `json:"finish_reason"`
+	LogProbs             *BifrostLogProbs      `json:"logprobs"`
+	ContentFilterResults json.RawMessage       `json:"content_filter_results,omitempty"` // Azure content-filter annotations for this choice, passed through untouched
+	StopSequence         *string               `json:"stop_sequence,omitempty"`          // Matched custom stop sequence; finish_reason is "stop"
+	StopDetails          *ResponsesStopDetails `json:"stop_details,omitempty"`           // Refusal detail when the provider reports one (Anthropic stop_details)
 
 	*TextCompletionResponseChoice
 	*ChatNonStreamResponseChoice
@@ -2018,6 +2025,7 @@ const (
 	BifrostServiceTierPriority    BifrostServiceTier = "priority"
 	BifrostServiceTierUltrafast   BifrostServiceTier = "ultrafast"
 	BifrostServiceTierProvisioned BifrostServiceTier = "provisioned"
+	BifrostServiceTierDeferred    BifrostServiceTier = "deferred"
 	// BifrostServiceTierFast is OpenAI Fast mode, the Priority tier renamed on
 	// 2026-07-30. OpenAI accepts "priority" and "fast" interchangeably and bills
 	// both at the same rates, so the two values share the priority pricing columns.
@@ -2059,7 +2067,7 @@ type TextCompletionResponseChoice struct {
 // ChatNonStreamResponseChoice represents a choice in the non-stream response
 type ChatNonStreamResponseChoice struct {
 	Message    *ChatMessage `json:"message"`
-	StopString *string      `json:"stop,omitempty"`
+	StopString *string      `json:"stop,omitempty"` // Deprecated: use BifrostResponseChoice.StopSequence; removed in the next release
 }
 
 // ChatStreamResponseChoice represents a choice in the stream response
@@ -2201,6 +2209,8 @@ type BifrostLLMUsage struct {
 	// AudioSeconds carries duration-based audio usage when a provider reports
 	// seconds instead of tokens.
 	AudioSeconds *float64 `json:"audio_seconds,omitempty"`
+	// Avatar is billable realtime avatar time, kept from the Responses usage it came from.
+	Avatar *AvatarUsage `json:"avatar,omitempty"`
 	// SearchUnits is the billable unit for rerank: Cohere and Bedrock both define one unit as
 	// a single query against up to 100 document chunks, so a request over that many chunks
 	// bills as several. Distinct from ChatCompletionTokensDetails.NumSearchQueries, which
@@ -2838,6 +2848,7 @@ type OutputCostDetails struct {
 	ReasoningCost     float64 `json:"reasoning_cost,omitempty"`
 	CitationCost      float64 `json:"citation_cost,omitempty"`
 	SearchQueriesCost float64 `json:"search_queries_cost,omitempty"`
+	AvatarCost        float64 `json:"avatar_cost,omitempty"` // Realtime avatar time
 }
 
 // AdditionalCostDetails breaks AdditionalCost down by category; sub-fields sum to
@@ -2981,6 +2992,7 @@ func (a *OutputCostDetails) deepCopy() *OutputCostDetails {
 		ReasoningCost:     a.ReasoningCost,
 		CitationCost:      a.CitationCost,
 		SearchQueriesCost: a.SearchQueriesCost,
+		AvatarCost:        a.AvatarCost,
 	}
 }
 
@@ -3047,6 +3059,7 @@ func (a *OutputCostDetails) add(b *OutputCostDetails) *OutputCostDetails {
 		ReasoningCost:     a.ReasoningCost + b.ReasoningCost,
 		CitationCost:      a.CitationCost + b.CitationCost,
 		SearchQueriesCost: a.SearchQueriesCost + b.SearchQueriesCost,
+		AvatarCost:        a.AvatarCost + b.AvatarCost,
 	}
 }
 
@@ -3153,6 +3166,7 @@ func (u *BifrostLLMUsage) DeepCopy() *BifrostLLMUsage {
 		c.SearchUnits = &su
 	}
 	c.ToolUsage = u.ToolUsage.DeepCopy()
+	c.Avatar = u.Avatar.DeepCopy()
 	c.Cost = u.Cost.DeepCopy()
 	if u.CostInUsdTicks != nil {
 		t := *u.CostInUsdTicks

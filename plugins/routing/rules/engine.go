@@ -62,8 +62,10 @@ type GovernanceScope struct {
 	UserID         string
 	TeamID         string
 	TeamName       string
+	TeamIDs        []string // every team the request is attributed to; TeamID is the primary one
 	CustomerID     string
 	CustomerName   string
+	CustomerIDs    []string // every customer the request is attributed to; CustomerID is the primary one
 }
 
 // EvaluationContext holds all data needed for routing rule evaluation
@@ -461,7 +463,19 @@ func buildScopeChain(scope GovernanceScope) []ScopeLevel {
 	appendScope("virtual_key", scope.VirtualKeyID)
 	appendScope("user", scope.UserID)
 	appendScope("team", scope.TeamID)
+	for _, id := range scope.TeamIDs {
+		if id == scope.TeamID {
+			continue
+		}
+		appendScope("team", id)
+	}
 	appendScope("customer", scope.CustomerID)
+	for _, id := range scope.CustomerIDs {
+		if id == scope.CustomerID {
+			continue
+		}
+		appendScope("customer", id)
+	}
 
 	// Global level (lowest precedence), and the only one every request matches at.
 	return append(chain, ScopeLevel{ScopeName: "global", ScopeID: ""})

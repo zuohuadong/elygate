@@ -81,12 +81,12 @@ func TestDashboardIssuanceAuditRegisteredRoutes(t *testing.T) {
 					AdminPassword: schemas.NewSecretVar(hash),
 				}))
 				tickets := issuanceAuditTickets(t, mode)
-				auth, err := handlers.InitAuthMiddleware(cs, tickets, nil, "issuance-setup-token")
+				auth, err := handlers.InitAuthMiddleware(cs, &configstore.ClientConfig{}, tickets, nil, "issuance-setup-token")
 				require.NoError(t, err)
 				audit := NewHandler(store, nil)
 				routes := router.New()
 				middlewares := []schemas.BifrostHTTPMiddleware{auth.APIMiddleware(), audit.ManagementAuditMiddleware(logger)}
-				sessionHandler, err := handlers.NewSessionHandler(store.ConfigStoreWithSessionAudit(), tickets)
+				sessionHandler, err := handlers.NewSessionHandler(store.ConfigStoreWithSessionAudit(), tickets, nil)
 				require.NoError(t, err)
 				if identity == "setup" {
 					sessionHandler.SetSetupLock(auth)
@@ -184,7 +184,7 @@ func TestDashboardWSTicketAuditFailurePreservesUsableTicket(t *testing.T) {
 				logger := bifrost.NewDefaultLogger(schemas.LogLevelError)
 				handlers.SetLogger(logger)
 				tickets := issuanceAuditTickets(t, mode)
-				auth, err := handlers.InitAuthMiddleware(cs, tickets, nil, "")
+				auth, err := handlers.InitAuthMiddleware(cs, &configstore.ClientConfig{}, tickets, nil, "")
 				require.NoError(t, err)
 				attempts := 0
 				require.NoError(t, cs.DB().Callback().Create().Before("gorm:create").Register("test:issuance-audit", func(tx *gorm.DB) {
@@ -204,7 +204,7 @@ func TestDashboardWSTicketAuditFailurePreservesUsableTicket(t *testing.T) {
 				}))
 				t.Cleanup(func() { cs.DB().Callback().Create().Remove("test:issuance-audit") })
 				routes := router.New()
-				auditSessionHandler, err := handlers.NewSessionHandler(cs, tickets)
+				auditSessionHandler, err := handlers.NewSessionHandler(cs, tickets, nil)
 				require.NoError(t, err)
 				auditSessionHandler.RegisterRoutes(routes,
 					auth.APIMiddleware(), NewHandler(store, nil).ManagementAuditMiddleware(logger))
@@ -249,7 +249,7 @@ func TestDashboardSetupIssuanceAuditFailurePreservesCookie(t *testing.T) {
 	logger := bifrost.NewDefaultLogger(schemas.LogLevelError)
 	handlers.SetLogger(logger)
 	tickets := issuanceAuditTickets(t, "memory")
-	auth, err := handlers.InitAuthMiddleware(cs, tickets, nil, "setup-failure-test-token")
+	auth, err := handlers.InitAuthMiddleware(cs, &configstore.ClientConfig{}, tickets, nil, "setup-failure-test-token")
 	require.NoError(t, err)
 	attempts := 0
 	require.NoError(t, cs.DB().Callback().Create().Before("gorm:create").Register("test:setup-issuance-audit", func(tx *gorm.DB) {
@@ -260,7 +260,7 @@ func TestDashboardSetupIssuanceAuditFailurePreservesCookie(t *testing.T) {
 	}))
 	t.Cleanup(func() { cs.DB().Callback().Create().Remove("test:setup-issuance-audit") })
 	routes := router.New()
-	sessionHandler, err := handlers.NewSessionHandler(cs, tickets)
+	sessionHandler, err := handlers.NewSessionHandler(cs, tickets, nil)
 	require.NoError(t, err)
 	sessionHandler.SetSetupLock(auth)
 	sessionHandler.RegisterRoutes(routes, auth.SetupLockMiddleware(), auth.APIMiddleware(),

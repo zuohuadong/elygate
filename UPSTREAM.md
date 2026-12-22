@@ -1,8 +1,8 @@
 # Upstream synchronization policy
 
 This working tree integrates Bifrost upstream commit
-`2d04dd26324768085e5041a316dd912c3641861d` (Go `1.27.4`, synced on 2026-12-05),
-on top of Elygate `284a5a1cfc41da23a726c2de8040e4db72a6fa52`.
+`636a8d6134834071c106318c0eaed8afb4dae959` (Go `1.27.4`, synced on 2026-12-22),
+on top of Elygate `ee518abd2096491f0d8eb1af4c1f82bb9294b2e1`.
 
 - Only panel-facing labels, titles, and visual assets use the **Elygate** display name.
 - Gateway, CLI, Helm, environment variables, protocol names, storage identifiers,
@@ -76,3 +76,37 @@ exists. They require licensed source access or a fork-owned implementation.
   OrbStack daemon and local PostgreSQL binaries (`initdb`, `pg_ctl`,
   `postgres`) are unavailable in this environment; local results remain scoped
   and do not imply live provider, production cluster, or release acceptance.
+
+## Local Validation On 2026-12-22
+
+- Upgraded the independent Svelte panel (`panel/`) to `@svadmin/core@0.93.0`,
+  `@svadmin/ui@0.153.0`, `svelte@5.63.0`, `svelte-check@4.8.2`,
+  `tailwindcss@4.3.5`, and `vite@8.4.5`, migrated to the Tailwind v4
+  single-entry `@svadmin/ui/tailwind.css` stylesheet, migrated 34 Svelte
+  templates to Svelte 5.63 runes syntax (`{@attach}`, `{const ... = $derived(...)}`),
+  verified `567` unit tests + `api-proxy` (`1/1`), `svelte-check` (`0` errors,
+  `0` warnings), production Vite build (`0` warnings), and synced `out/` into
+  `transports/bifrost-http/ui`.
+- Integrated upstream `maximhq/bifrost` `dev` at
+  `636a8d6134834071c106318c0eaed8afb4dae959` (Go `1.27.4`, `core v1.21.0`,
+  `framework v1.18.0`) as a 2-parent merge on top of
+  `ee518abd2096491f0d8eb1af4c1f82bb9294b2e1`, preserving coexisting upstream
+  `ModelRouter` (`/api/routing/model-routers*`) and Elygate routing rules,
+  drafts, policy versions, releases, simulation, and shadow evaluation
+  (`/api/routing/rules*`, `/api/control-plane/routing/*`), client header
+  disguise presets, dual `pgvector`/`sqlite` vectorstore configuration, and
+  `livestore` PostgreSQL pool rotation.
+- Regenerated bundled OpenAPI artifacts (`docs/openapi/openapi.json` and
+  `docs/openapi/openapi-oss.json`) and verified
+  `docs/openapi/spec_invariants_test.py` (`38 passed, 0 failed`), production
+  preflight and backup tests (`scripts/production/single-node-{preflight,backup}.test.sh`),
+  `enterprise/employee-portal` (`16/16` tests, check, and build), standalone
+  `GOWORK=off` gateway build, Go unit suites across `core`, `framework`,
+  `plugins/*`, and `transports/bifrost-http/lib`, all 9 SQLite `api-contracts`
+  suites (including `-race` routing installation crash and policy activation),
+  and all 3 live-gateway Panel runtime E2E suites (`test:relay-runtime`,
+  `test:routing-drafts-runtime`, and `test:employee-runtime` across compact and
+  signed SQLite modes).
+- Live PostgreSQL acceptance remains scoped to CI where `postgresql-16` / Docker
+  daemons are provisioned; local results do not imply live provider, production
+  cluster, or release acceptance.

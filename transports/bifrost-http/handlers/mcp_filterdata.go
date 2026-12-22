@@ -6,6 +6,7 @@ import (
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/valyala/fasthttp"
 )
 
@@ -69,8 +70,13 @@ func (h *MCPHandler) getMCPClientFilterData(ctx *fasthttp.RequestCtx) {
 	} else {
 		// Third-party ConfigStore implementations are not forced to add a downstream
 		// method. Keep them source-compatible with a functional, less efficient fallback.
-		var clients []*schemas.MCPClientConfig
-		clients, err = h.store.ConfigStore.GetMCPClientConfigs(ctx)
+		var rows []tables.TableMCPClient
+		rows, err = h.store.ConfigStore.GetMCPClients(ctx)
+		clients := make([]*schemas.MCPClientConfig, 0, len(rows))
+		for i := range rows {
+			cfg := configstore.MCPClientConfigFromTable(&rows[i])
+			clients = append(clients, &cfg)
+		}
 		stored = mcpClientFilterDataFromConfigs(clients)
 	}
 	if err != nil {

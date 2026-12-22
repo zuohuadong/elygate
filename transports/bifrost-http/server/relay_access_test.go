@@ -7,7 +7,6 @@ import (
 
 	"github.com/fasthttp/router"
 	bifrost "github.com/maximhq/bifrost/core"
-	"github.com/maximhq/bifrost/core/relay"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/livestore"
@@ -54,7 +53,6 @@ func TestRelayRoutesHonorApplicationBindingRevocation(t *testing.T) {
 		Config: cfg, Client: client, Router: router.New(),
 		Ctx:                 schemas.NewBifrostContext(ctx, schemas.NoDeadline),
 		ControlPlaneHandler: controlplane.NewHandler(store, nil),
-		relays:              relay.NewManager(nil, nil),
 	}
 	require.NoError(t, s.RegisterInferenceRoutes(ctx))
 	t.Cleanup(s.wsPool.Close)

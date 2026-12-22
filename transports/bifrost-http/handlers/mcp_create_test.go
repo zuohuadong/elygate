@@ -14,12 +14,12 @@ import (
 func newDisabledMCPTestHandler(t *testing.T) (*MCPHandler, *recordingMCPManager, configstore.ConfigStore) {
 	t.Helper()
 	store := newTestConfigStore(t)
-	manager := &recordingMCPManager{}
 	runtimeConfig := &lib.Config{
 		ConfigStore:  store,
 		ClientConfig: &configstore.ClientConfig{},
 		LiveStore:    liveStoreForTest(t),
 	}
+	manager := &recordingMCPManager{config: runtimeConfig}
 	return &MCPHandler{
 		manager:           manager,
 		governanceManager: pricingOverrideTestGovernanceManager{},
@@ -62,10 +62,8 @@ func TestAddMCPClientPreservesDisabledStateWithoutConnecting(t *testing.T) {
 			handler.addMCPClient(ctx)
 
 			require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
-			require.NotNil(t, manager.addedConfig)
-			require.True(t, manager.addedConfig.Disabled)
 			require.Zero(t, manager.verifyHeadersCalls)
-			persisted, err := store.GetMCPClientConfigByID(ctx, clientID)
+			persisted, err := store.GetMCPClientByID(ctx, clientID)
 			require.NoError(t, err)
 			require.True(t, persisted.Disabled)
 			var response map[string]any

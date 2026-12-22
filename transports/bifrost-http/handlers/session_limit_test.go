@@ -50,7 +50,7 @@ func loginLimitRequest(source, body string) *fasthttp.RequestCtx {
 func TestDashboardLoginLimitProductionConstructor(t *testing.T) {
 	// Cases: first/fifth/sixth, username/header rotation, other real IP, fresh handler.
 	store := newLoginLimitStore(t)
-	handler, err := NewSessionHandler(store, nil)
+	handler, err := NewSessionHandler(store, nil, nil)
 	require.NoError(t, err)
 	require.NotNil(t, handler.loginLimiter)
 	for attempt := 0; attempt < 8; attempt++ {
@@ -70,7 +70,7 @@ func TestDashboardLoginLimitProductionConstructor(t *testing.T) {
 		require.Empty(t, request.Response.Header.PeekCookie("token"))
 	}
 	require.Zero(t, store.sessionAdds)
-	freshHandler, err := NewSessionHandler(store, nil)
+	freshHandler, err := NewSessionHandler(store, nil, nil)
 	require.NoError(t, err)
 	for _, fresh := range []struct {
 		handler *SessionHandler
@@ -107,7 +107,7 @@ func TestDashboardLoginLimitResponsePriority(t *testing.T) {
 			case "session-error":
 				store.sessionErr, status = errors.New("test session unavailable"), 500
 			}
-			handler, err := NewSessionHandler(store, nil)
+			handler, err := NewSessionHandler(store, nil, nil)
 			require.NoError(t, err)
 			for attempt := 0; attempt < 6; attempt++ {
 				request := loginLimitRequest("192.0.2.10", body)
@@ -146,7 +146,7 @@ func TestDashboardLoginLimitResponsePriority(t *testing.T) {
 
 func TestDashboardLoginLimitConcurrentAttempts(t *testing.T) {
 	store := newLoginLimitStore(t)
-	handler, err := NewSessionHandler(store, nil)
+	handler, err := NewSessionHandler(store, nil, nil)
 	require.NoError(t, err)
 	var workers sync.WaitGroup
 	start := make(chan struct{})
@@ -220,7 +220,7 @@ func TestDashboardLoginLimitFinishesAttempts(t *testing.T) {
 				store.sessionErr = errors.New("test session unavailable")
 			}
 			recorder := &dashboardLimitRecorder{denied: scenario == "denied"}
-			handler, err := NewSessionHandler(store, nil)
+			handler, err := NewSessionHandler(store, nil, nil)
 			require.NoError(t, err)
 			handler.loginLimiter = recorder
 			if scenario == "missing-store" {
@@ -261,7 +261,7 @@ func TestDashboardLoginLimitDirectTestHandlerBypass(t *testing.T) {
 func TestDashboardLoginLimitSourceCapacity(t *testing.T) {
 	store := newLoginLimitStore(t)
 	store.auth.IsEnabled = false
-	handler, err := NewSessionHandler(store, nil)
+	handler, err := NewSessionHandler(store, nil, nil)
 	require.NoError(t, err)
 	for source := range 4097 {
 		ip := fmt.Sprintf("2001:db8::%x", source+1)
@@ -297,7 +297,7 @@ func BenchmarkDashboardLoginRateLimit(b *testing.B) {
 			case "hash_error":
 				store.auth.AdminPassword = schemas.NewSecretVar("invalid")
 			}
-			handler, err := NewSessionHandler(store, nil)
+			handler, err := NewSessionHandler(store, nil, nil)
 			require.NoError(b, err)
 			request := loginLimitRequest("192.0.2.10", body)
 			if path == "throttled" {

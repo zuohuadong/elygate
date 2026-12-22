@@ -99,7 +99,7 @@ func TestDashboardSessionFlushAuditConfigRoutes(t *testing.T) {
 				}))
 			}
 			require.NoError(t, cs.CreateSession(ctx, &configtables.SessionsTable{Token: token, ExpiresAt: time.Now().Add(time.Hour)}))
-			auth, err := handlers.InitAuthMiddleware(cs, nil, nil, setupToken)
+			auth, err := handlers.InitAuthMiddleware(cs, &configstore.ClientConfig{}, nil, nil, setupToken)
 			require.NoError(t, err)
 			// Keep unrelated client settings identical to the request's decoded defaults.
 			var initialClient configstore.ClientConfig
@@ -117,7 +117,7 @@ func TestDashboardSessionFlushAuditConfigRoutes(t *testing.T) {
 				manager.saveErr = errors.New("auth save failed")
 			}
 			injectDashboardFlushFailure(t, cs, tc.failure)
-			handler, err := handlers.NewConfigHandler(manager, struct{ handlers.PluginManager }{}, cfg)
+			handler, err := handlers.NewConfigHandler(manager, cfg)
 			require.NoError(t, err)
 			flusherCalls := 0
 			handler.SetSessionFlusher(func(request *fasthttp.RequestCtx) error {

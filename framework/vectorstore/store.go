@@ -16,7 +16,9 @@ const (
 	VectorStoreTypeRedis    VectorStoreType = "redis"
 	VectorStoreTypeQdrant   VectorStoreType = "qdrant"
 	VectorStoreTypePinecone VectorStoreType = "pinecone"
-	VectorStoreTypePgvector VectorStoreType = "pgvector"
+	VectorStoreTypePgVector VectorStoreType = "pgvector"
+	// VectorStoreTypePgvector is kept as an alias for the Elygate pgvector backend.
+	VectorStoreTypePgvector                 = VectorStoreTypePgVector
 	VectorStoreTypeSqlite   VectorStoreType = "sqlite"
 	VectorStoreTypeChromem  VectorStoreType = "chromem"
 )
@@ -263,12 +265,29 @@ func (c *Config) UnmarshalJSON(data []byte) error {
 			return fmt.Errorf("failed to unmarshal pinecone config: %w", err)
 		}
 		c.Config = pineconeConfig
-	case VectorStoreTypePgvector:
-		var pgvectorConfig PgvectorConfig
-		if err := json.Unmarshal(temp.Config, &pgvectorConfig); err != nil {
+	case VectorStoreTypePgVector:
+		if len(temp.Config) == 0 {
+			return fmt.Errorf("failed to unmarshal pgvector config: config is required")
+		}
+		var probe map[string]json.RawMessage
+		if err := json.Unmarshal(temp.Config, &probe); err != nil {
 			return fmt.Errorf("failed to unmarshal pgvector config: %w", err)
 		}
-		c.Config = pgvectorConfig
+		if _, ok := probe["connection_string"]; ok {
+			var pgvectorConfig PgvectorConfig
+			if err := json.Unmarshal(temp.Config, &pgvectorConfig); err != nil {
+				return fmt.Errorf("failed to unmarshal pgvector config: %w", err)
+			}
+			c.Config = pgvectorConfig
+		} else {
+			var pgVectorConfig PgVectorConfig
+			if len(temp.Config) > 0 {
+				if err := json.Unmarshal(temp.Config, &pgVectorConfig); err != nil {
+					return fmt.Errorf("failed to unmarshal pgvector config: %w", err)
+				}
+			}
+			c.Config = pgVectorConfig
+		}
 	case VectorStoreTypeSqlite:
 		var sqliteConfig SqliteConfig
 		if err := json.Unmarshal(temp.Config, &sqliteConfig); err != nil {
@@ -338,15 +357,28 @@ func NewVectorStore(ctx context.Context, config *Config, logger schemas.Logger) 
 			return nil, fmt.Errorf("invalid pinecone config")
 		}
 		return newPineconeStore(ctx, &pineconeConfig, logger)
-	case VectorStoreTypePgvector:
+	case VectorStoreTypePgVector:
 		if config.Config == nil {
 			return nil, fmt.Errorf("pgvector config is required")
 		}
-		pgvectorConfig, ok := config.Config.(PgvectorConfig)
-		if !ok {
+		switch cfg := config.Config.(type) {
+		case PgvectorConfig:
+			return newPgvectorStore(ctx, &cfg, logger)
+		case *PgvectorConfig:
+			if cfg == nil {
+				return nil, fmt.Errorf("pgvector config is required")
+			}
+			return newPgvectorStore(ctx, cfg, logger)
+		case PgVectorConfig:
+			return newPgVectorStore(ctx, &cfg, logger)
+		case *PgVectorConfig:
+			if cfg == nil {
+				return nil, fmt.Errorf("pgvector config is required")
+			}
+			return newPgVectorStore(ctx, cfg, logger)
+		default:
 			return nil, fmt.Errorf("invalid pgvector config")
 		}
-		return newPgvectorStore(ctx, &pgvectorConfig, logger)
 	case VectorStoreTypeSqlite:
 		if config.Config == nil {
 			return nil, fmt.Errorf("sqlite config is required")

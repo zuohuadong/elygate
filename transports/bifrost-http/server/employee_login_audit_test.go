@@ -15,6 +15,7 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/encrypt"
+	"github.com/maximhq/bifrost/framework/livestore/livestoretest"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/controlplane"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/employees"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/handlers"
@@ -177,7 +178,7 @@ func TestEmployeeLoginFailureAuditPersistenceAndIdentity(t *testing.T) {
 			}
 			// Chain verification never calls a governance mutation manager.
 			manager := &struct{ handlers.GovernanceManager }{}
-			governance, err := handlers.NewGovernanceHandler(manager, cs, nil, nil, nil, nil)
+			governance, err := handlers.NewGovernanceHandler(manager, cs, livestoretest.Loaded(t), nil, nil, nil, nil)
 			require.NoError(t, err)
 			governance.RegisterRoutes(r)
 			verify := &fasthttp.RequestCtx{}

@@ -23,6 +23,8 @@ import (
 	"gorm.io/gorm"
 )
 
+// mockRoutingManager is a RoutingManager for handler tests: it accepts every analyzer config, and
+// tests embed it and override the methods they exercise.
 type mockRoutingManager struct {
 	RoutingManager
 	reloadedConfig *complexity.AnalyzerConfig
@@ -34,6 +36,7 @@ type mockRoutingManager struct {
 	reloadRuleErr  error
 }
 
+// ValidateComplexityAnalyzerConfig accepts every config.
 func (m *mockRoutingManager) ValidateComplexityAnalyzerConfig(_ context.Context, _ *complexity.AnalyzerConfig) error {
 	return nil
 }
@@ -603,317 +606,39 @@ func TestComplexityAnalyzerConfigResetReportsReloadFailure(t *testing.T) {
 // handler so the two can never drift.
 func TestRoutingRoutesServeCanonicalAndLegacyPaths(t *testing.T) {
 	r := router.New()
-	h := &RoutingHandler{}
-	h.RegisterRoutes(r)
+	(&RoutingHandler{}).RegisterRoutes(r)
 
-	pairs := []struct {
-		method    string
-		canonical string
-		legacy    string
+	unserved := []struct {
+		methods          []string
+		current, earlier string
 	}{
-		{fasthttp.MethodGet, "/api/routing/rules", "/api/governance/routing-rules"},
-		{fasthttp.MethodPost, "/api/routing/rules", "/api/governance/routing-rules"},
-		{fasthttp.MethodGet, "/api/routing/rules/{rule_id}", "/api/governance/routing-rules/{rule_id}"},
-		{fasthttp.MethodPut, "/api/routing/rules/{rule_id}", "/api/governance/routing-rules/{rule_id}"},
-		{fasthttp.MethodDelete, "/api/routing/rules/{rule_id}", "/api/governance/routing-rules/{rule_id}"},
-		{fasthttp.MethodGet, "/api/routing/complexity-analyzer-config", "/api/governance/complexity-analyzer-config"},
-		{fasthttp.MethodPut, "/api/routing/complexity-analyzer-config", "/api/governance/complexity-analyzer-config"},
-		{fasthttp.MethodPost, "/api/routing/complexity-analyzer-config/reset", "/api/governance/complexity-analyzer-config/reset"},
+		{[]string{fasthttp.MethodGet, fasthttp.MethodPost}, "/api/routing/rules", "/api/governance/routing-rules"},
+		{[]string{fasthttp.MethodGet, fasthttp.MethodPut, fasthttp.MethodDelete}, "/api/routing/rules/rule-1", "/api/governance/routing-rules/rule-1"},
+		{[]string{fasthttp.MethodGet, fasthttp.MethodPut}, "/api/routing/complexity-analyzer-config", "/api/governance/complexity-analyzer-config"},
+		{[]string{fasthttp.MethodPost}, "/api/routing/complexity-analyzer-config/reset", "/api/governance/complexity-analyzer-config/reset"},
+		{[]string{fasthttp.MethodGet}, "/api/routing/complexity-analyzer-status", ""},
+		{[]string{fasthttp.MethodPost}, "/api/routing/complexity-analyzer-status/retry", ""},
 	}
-
-	for _, pair := range pairs {
-		for _, path := range []string{pair.canonical, pair.legacy} {
-			if got := countRegisteredRoute(r, pair.method, path); got != 1 {
-				t.Fatalf("%s %s registrations = %d, want 1", pair.method, path, got)
+	for _, paths := range unserved {
+		for _, method := range paths.methods {
+			for _, path := range []string{paths.current, paths.earlier} {
+				if path == "" {
+					continue
+				}
+				t.Run(method+" "+path, func(t *testing.T) {
+					ctx := &fasthttp.RequestCtx{}
+					ctx.Request.Header.SetMethod(method)
+					ctx.Request.SetRequestURI(path)
+					ctx.Request.SetBody([]byte(`{"name":"anything"}`))
+					r.Handler(ctx)
+					require.Equal(t, fasthttp.StatusNotFound, ctx.Response.StatusCode(), "body: %s", ctx.Response.Body())
+				})
 			}
 		}
 	}
 }
 
-// reloadRecordingRoutingManager accepts rule reloads so the CRUD handlers can run end to end.
-type reloadRecordingRoutingManager struct {
-	RoutingManager
-	reloaded []string
-}
-
-func (m *reloadRecordingRoutingManager) ReloadRoutingRule(_ context.Context, id string, opts ...livestore.RefreshOption) error {
-	m.reloaded = append(m.reloaded, id)
-	return nil
-}
-
-// ruleFallbacksJSON returns the "fallbacks" array of a handler response exactly as the client sees it.
-func ruleFallbacksJSON(t *testing.T, ctx *fasthttp.RequestCtx) string {
-	t.Helper()
-	require.Less(t, ctx.Response.StatusCode(), 300, "unexpected status: %s", string(ctx.Response.Body()))
-	var resp struct {
-		Rule struct {
-			ID        string          `json:"id"`
-			Fallbacks json.RawMessage `json:"fallbacks"`
-		} `json:"rule"`
-	}
-	require.NoError(t, json.Unmarshal(ctx.Response.Body(), &resp))
-	if len(resp.Rule.Fallbacks) == 0 {
-		return ""
-	}
-	return string(resp.Rule.Fallbacks)
-}
-
-// TestRoutingRuleFallbacksRoundTrip pins the fallbacks a client sends, reads back and edits through
-// the routing rule API: both forms survive create, GET and the stored column; a PUT without
-// fallbacks keeps them, a PUT with fallbacks replaces them, an empty list clears them, and an
-// invalid PUT leaves them untouched.
-func TestRoutingRuleFallbacksRoundTrip(t *testing.T) {
-	SetLogger(&mockLogger{})
-	store := setupPricingOverrideHandlerStore(t)
-	manager := &reloadRecordingRoutingManager{}
-	handler := &RoutingHandler{configStore: store, manager: manager}
-
-	created := `["anthropic/claude-sonnet-4","azure/",{"provider":"vertex","model":"gemini-2.5-pro","key_id":"k-1"},{"provider":"groq","model":"llama-3.1-8b-instant"},{"provider":"bedrock","model":"","key_id":"k-2"}]`
-	// An unpinned object is normalized to its legacy string; everything else comes back as sent.
-	wantCreated := `["anthropic/claude-sonnet-4","azure/",{"provider":"vertex","model":"gemini-2.5-pro","key_id":"k-1"},"groq/llama-3.1-8b-instant",{"provider":"bedrock","model":"","key_id":"k-2"}]`
-
-	createCtx := newTestRequestCtx(`{"name":"fb-roundtrip","cel_expression":"model == \"gpt-4o\"","targets":[{"provider":"openai","weight":1}],"fallbacks":` + created + `}`)
-	handler.createRoutingRule(createCtx)
-	require.JSONEq(t, wantCreated, ruleFallbacksJSON(t, createCtx))
-	var createResp struct {
-		Rule struct {
-			ID string `json:"id"`
-		} `json:"rule"`
-	}
-	require.NoError(t, json.Unmarshal(createCtx.Response.Body(), &createResp))
-	ruleID := createResp.Rule.ID
-	require.Equal(t, []string{ruleID}, manager.reloaded)
-
-	get := func() string {
-		ctx := newTestRequestCtx("")
-		ctx.SetUserValue("rule_id", ruleID)
-		handler.getRoutingRule(ctx)
-		return ruleFallbacksJSON(t, ctx)
-	}
-	put := func(body string) *fasthttp.RequestCtx {
-		ctx := newTestRequestCtx(body)
-		ctx.SetUserValue("rule_id", ruleID)
-		handler.updateRoutingRule(ctx)
-		return ctx
-	}
-	storedColumn := func() string {
-		rule, err := store.GetRoutingRule(context.Background(), ruleID)
-		require.NoError(t, err)
-		if rule.Fallbacks == nil {
-			return ""
-		}
-		return *rule.Fallbacks
-	}
-
-	require.Equal(t, wantCreated, get(), "GET must return the fallbacks byte-for-byte")
-	require.Equal(t, wantCreated, storedColumn(), "the stored column must hold the same bytes")
-
-	t.Run("PUT without fallbacks keeps them", func(t *testing.T) {
-		ctx := put(`{"description":"renamed"}`)
-		require.Equal(t, wantCreated, ruleFallbacksJSON(t, ctx))
-		require.Equal(t, wantCreated, get())
-	})
-
-	t.Run("invalid PUT is rejected and leaves them untouched", func(t *testing.T) {
-		for _, body := range []string{
-			`{"fallbacks":["gpt-4o"]}`,
-			`{"fallbacks":[{"key_id":"k-1"}]}`,
-			`{"fallbacks":[{"provider":"vertex","provider_key_name":"prod"}]}`,
-			`{"fallbacks":[""]}`,
-			`{"fallbacks":[null]}`,
-		} {
-			ctx := put(body)
-			require.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode(), "%s: %s", body, string(ctx.Response.Body()))
-			require.Equal(t, wantCreated, get(), "%s changed the stored fallbacks", body)
-		}
-	})
-
-	t.Run("PUT with fallbacks replaces them", func(t *testing.T) {
-		replaced := `[{"provider":"anthropic","model":"claude-sonnet-4","key_id":"k-3"},"openai/gpt-4o-mini"]`
-		ctx := put(`{"fallbacks":` + replaced + `}`)
-		require.Equal(t, replaced, ruleFallbacksJSON(t, ctx))
-		require.Equal(t, replaced, get())
-		require.Equal(t, replaced, storedColumn())
-	})
-
-	t.Run("PUT with an empty list clears them", func(t *testing.T) {
-		ctx := put(`{"fallbacks":[]}`)
-		require.Equal(t, "", ruleFallbacksJSON(t, ctx))
-		require.Equal(t, "", get())
-		require.Equal(t, "", storedColumn())
-	})
-}
-
-// TestCreateRoutingRuleRejectsInvalidFallbacks pins that a create with a bad fallback returns 400
-// and stores nothing.
-func TestCreateRoutingRuleRejectsInvalidFallbacks(t *testing.T) {
-	SetLogger(&mockLogger{})
-	store := setupPricingOverrideHandlerStore(t)
-	manager := &reloadRecordingRoutingManager{}
-	handler := &RoutingHandler{configStore: store, manager: manager}
-
-	for _, fallbacks := range []string{
-		`["gpt-4o"]`,
-		`["meta-llama/Llama-3.1-8B"]`,
-		`[""]`,
-		`[{"key_id":"k-1"}]`,
-		`[{"provider":"vertex","provider_key_name":"prod"}]`,
-		`[{"provider":"unregistered","model":"claude-sonnet-5","key_id":"k-1"}]`,
-		`[{"provider":" ","model":"claude-sonnet-5"}]`,
-		`[1]`,
-	} {
-		t.Run(fallbacks, func(t *testing.T) {
-			ctx := newTestRequestCtx(`{"name":"bad-fb","cel_expression":"true","targets":[{"provider":"openai","weight":1}],"fallbacks":` + fallbacks + `}`)
-			handler.createRoutingRule(ctx)
-			require.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode(), string(ctx.Response.Body()))
-		})
-	}
-	rules, err := store.GetRoutingRules(context.Background())
-	require.NoError(t, err)
-	require.Empty(t, rules, "a rejected create must not store a rule")
-	require.Empty(t, manager.reloaded)
-}
-
-// TestRoutingRuleDuplicatePriorityIsAConflict pins that a create or update colliding with another
-// rule's priority in the same scope answers 409 naming the priority, not a 500, and changes nothing.
-func TestRoutingRuleDuplicatePriorityIsAConflict(t *testing.T) {
-	SetLogger(&mockLogger{})
-	store := setupPricingOverrideHandlerStore(t)
-	manager := &reloadRecordingRoutingManager{}
-	handler := &RoutingHandler{configStore: store, manager: manager}
-
-	create := func(t *testing.T, name string, priority int) *fasthttp.RequestCtx {
-		t.Helper()
-		ctx := newTestRequestCtx(fmt.Sprintf(`{"name":%q,"cel_expression":"true","targets":[{"provider":"openai","weight":1}],"priority":%d}`, name, priority))
-		handler.createRoutingRule(ctx)
-		return ctx
-	}
-	ruleID := func(t *testing.T, ctx *fasthttp.RequestCtx) string {
-		t.Helper()
-		var resp struct {
-			Rule tables.TableRoutingRule `json:"rule"`
-		}
-		require.NoError(t, json.Unmarshal(ctx.Response.Body(), &resp))
-		require.NotEmpty(t, resp.Rule.ID)
-		return resp.Rule.ID
-	}
-
-	first := create(t, "first", 3)
-	require.Equal(t, fasthttp.StatusOK, first.Response.StatusCode(), string(first.Response.Body()))
-
-	dup := create(t, "duplicate", 3)
-	require.Equal(t, fasthttp.StatusConflict, dup.Response.StatusCode(), string(dup.Response.Body()))
-	require.Contains(t, string(dup.Response.Body()), "priority 3 already exists")
-
-	other := create(t, "other", 4)
-	require.Equal(t, fasthttp.StatusOK, other.Response.StatusCode(), string(other.Response.Body()))
-	otherID := ruleID(t, other)
-
-	put := newTestRequestCtx(`{"priority":3}`)
-	put.SetUserValue("rule_id", otherID)
-	handler.updateRoutingRule(put)
-	require.Equal(t, fasthttp.StatusConflict, put.Response.StatusCode(), string(put.Response.Body()))
-	require.Contains(t, string(put.Response.Body()), "priority 3 already exists")
-
-	rules, err := store.GetRoutingRules(context.Background())
-	require.NoError(t, err)
-	require.Len(t, rules, 2, "a conflicting create must not store a rule")
-	for _, r := range rules {
-		if r.ID == otherID {
-			require.Equal(t, 4, r.Priority, "a conflicting update must not change the stored priority")
-		}
-	}
-	require.Equal(t, []string{ruleID(t, first), otherID}, manager.reloaded, "only accepted writes reload the rule")
-
-	// A scoped rule reusing another's name in the same scope conflicts on the name, not the
-	// priority: still a 409, but advice to change the priority could not resolve it.
-	require.NoError(t, store.CreateTeam(context.Background(), &tables.TableTeam{ID: "team-1", Name: "Team 1"}))
-	scoped := func(t *testing.T, name string, priority int) *fasthttp.RequestCtx {
-		t.Helper()
-		ctx := newTestRequestCtx(fmt.Sprintf(`{"name":%q,"cel_expression":"true","targets":[{"provider":"openai","weight":1}],"priority":%d,"scope":"team","scope_id":"team-1"}`, name, priority))
-		handler.createRoutingRule(ctx)
-		return ctx
-	}
-	named := scoped(t, "team rule", 10)
-	require.Equal(t, fasthttp.StatusOK, named.Response.StatusCode(), string(named.Response.Body()))
-	sameName := scoped(t, "team rule", 11)
-	require.Equal(t, fasthttp.StatusConflict, sameName.Response.StatusCode(), string(sameName.Response.Body()))
-	require.NotContains(t, string(sameName.Response.Body()), "priority", "a name conflict must not be blamed on the priority")
-
-	renamed := scoped(t, "another team rule", 12)
-	require.Equal(t, fasthttp.StatusOK, renamed.Response.StatusCode(), string(renamed.Response.Body()))
-	rename := newTestRequestCtx(`{"name":"team rule"}`)
-	rename.SetUserValue("rule_id", ruleID(t, renamed))
-	handler.updateRoutingRule(rename)
-	require.Equal(t, fasthttp.StatusConflict, rename.Response.StatusCode(), string(rename.Response.Body()))
-	require.NotContains(t, string(rename.Response.Body()), "priority", "a name conflict must not be blamed on the priority")
-}
-
-// TestRoutingTargetTTFTTimeoutValidation pins a target's ttft_timeout_ms on
-// create and update: 1..300000 is stored, 0 means "off", targets are replaced
-// wholesale on update so omitting it there clears it, and anything else is a 400.
-func TestRoutingTargetTTFTTimeoutValidation(t *testing.T) {
-	SetLogger(&mockLogger{})
-	store := setupPricingOverrideHandlerStore(t)
-	handler := &RoutingHandler{configStore: store, manager: &mockRoutingManager{}}
-
-	targets := func(ttft string) string {
-		return fmt.Sprintf(`[{"provider":"openai","model":"gpt-4o-mini","weight":1%s}]`, ttft)
-	}
-	create := func(t *testing.T, name, ttft string) (int, string) {
-		t.Helper()
-		body := fmt.Sprintf(`{"name":%q,"cel_expression":"true","targets":%s,"priority":%d}`, name, targets(ttft), len(name))
-		ctx := newTestRequestCtx(body)
-		handler.createRoutingRule(ctx)
-		var resp struct {
-			Rule tables.TableRoutingRule `json:"rule"`
-		}
-		_ = json.Unmarshal(ctx.Response.Body(), &resp)
-		return ctx.Response.StatusCode(), resp.Rule.ID
-	}
-	update := func(t *testing.T, id, body string) int {
-		t.Helper()
-		ctx := newTestRequestCtx(body)
-		ctx.SetUserValue("rule_id", id)
-		handler.updateRoutingRule(ctx)
-		return ctx.Response.StatusCode()
-	}
-	stored := func(t *testing.T, id string) *int {
-		t.Helper()
-		rule, err := store.GetRoutingRule(context.Background(), id)
-		require.NoError(t, err)
-		require.Len(t, rule.Targets, 1)
-		return rule.Targets[0].TTFTTimeoutMs
-	}
-
-	status, id := create(t, "ttft-set", `,"ttft_timeout_ms":1500`)
-	require.Equal(t, fasthttp.StatusOK, status)
-	require.NotNil(t, stored(t, id))
-	require.Equal(t, 1500, *stored(t, id))
-
-	status, offID := create(t, "ttft-zero", `,"ttft_timeout_ms":0`)
-	require.Equal(t, fasthttp.StatusOK, status)
-	require.Nil(t, stored(t, offID), "0 must mean no TTFT deadline")
-
-	for _, bad := range []string{`,"ttft_timeout_ms":-1`, `,"ttft_timeout_ms":300001`} {
-		status, _ = create(t, "ttft-bad"+bad[len(bad)-2:], bad)
-		require.Equal(t, fasthttp.StatusBadRequest, status, "create with %s", bad)
-	}
-
-	require.Equal(t, fasthttp.StatusOK, update(t, id, `{"description":"no targets field"}`))
-	require.Equal(t, 1500, *stored(t, id), "an update that omits targets must keep them and their deadline")
-
-	require.Equal(t, fasthttp.StatusBadRequest, update(t, id, `{"targets":`+targets(`,"ttft_timeout_ms":999999`)+`}`))
-	require.Equal(t, 1500, *stored(t, id), "a rejected update must not change it")
-
-	require.Equal(t, fasthttp.StatusOK, update(t, id, `{"targets":`+targets(`,"ttft_timeout_ms":250`)+`}`))
-	require.Equal(t, 250, *stored(t, id))
-
-	require.Equal(t, fasthttp.StatusOK, update(t, id, `{"targets":`+targets(`,"ttft_timeout_ms":0`)+`}`))
-	require.Nil(t, stored(t, id), "0 on update must clear the deadline")
-}
-
-// scopeRefusingStore is the real store with routing writes that refuse the user scope "hidden-user"
+// scopeRefusingStore is the real store with router writes that refuse the user scope "hidden-user"
 // with ErrNotFound and save nothing, the way a store that holds users refuses one the caller cannot
 // see. A routing save on the router "vanishing" deletes it first and answers ErrNotFound, as a save
 // landing after a concurrent delete does. A routing save on the router "unreadable" answers
@@ -931,22 +656,6 @@ func refusedScope(scope string, scopeID *string) error {
 		return fmt.Errorf("user %s: %w", *scopeID, configstore.ErrNotFound)
 	}
 	return nil
-}
-
-// CreateRoutingRule refuses a rule on the hidden user and saves any other.
-func (s scopeRefusingStore) CreateRoutingRule(ctx context.Context, rule *tables.TableRoutingRule, tx ...*gorm.DB) error {
-	if err := refusedScope(rule.Scope, rule.ScopeID); err != nil {
-		return err
-	}
-	return s.ConfigStore.CreateRoutingRule(ctx, rule, tx...)
-}
-
-// UpdateRoutingRule refuses a rule moved to the hidden user and saves any other.
-func (s scopeRefusingStore) UpdateRoutingRule(ctx context.Context, rule *tables.TableRoutingRule, tx ...*gorm.DB) error {
-	if err := refusedScope(rule.Scope, rule.ScopeID); err != nil {
-		return err
-	}
-	return s.ConfigStore.UpdateRoutingRule(ctx, rule, tx...)
 }
 
 // CreateModelRouter refuses a router routed to the hidden user and saves any other.
@@ -988,52 +697,25 @@ func (s scopeRefusingStore) SetModelRouterRouting(ctx context.Context, routerID 
 	return s.ConfigStore.SetModelRouterRouting(ctx, routerID, routing, tx...)
 }
 
-// TestRoutingWritesAnswer400WhenTheStoreRefusesTheScope checks that a routing rule or model router
-// write the store refuses with ErrNotFound is answered 400 with the store's message, on create and on
-// update, with nothing saved or reloaded; that a scope the store accepts is saved; that a routing
-// save on a router deleted before it lands is still 404; that one whose router can no longer be read
-// is 500, not 400; and that the store alone, which holds no users, accepts any user id.
+// TestRoutingWritesAnswer400WhenTheStoreRefusesTheScope checks that a model router write the store
+// refuses with ErrNotFound is answered 400 with the store's message, on create and on update, with
+// nothing saved or reloaded; that a scope the store accepts is saved; that a routing save on a router
+// deleted before it lands is still 404; that one whose router can no longer be read is 500, not 400;
+// and that the store alone, which holds no users, accepts any user id.
 func TestRoutingWritesAnswer400WhenTheStoreRefusesTheScope(t *testing.T) {
 	SetLogger(&mockLogger{})
 	base := setupPricingOverrideHandlerStore(t)
 	store := scopeRefusingStore{ConfigStore: base, unreadable: &atomic.Bool{}}
-	rules := &reloadRecordingRoutingManager{}
-	ruleHandler := &RoutingHandler{configStore: store, manager: rules}
 	routers := &modelRouterManagerFake{}
 	routerHandler := &RoutingHandler{configStore: store, manager: routers}
-	ruleBody := func(name, userID string) string {
-		return fmt.Sprintf(`{"name":%q,"cel_expression":"model == \"gpt-4o\"","scope":"user","scope_id":%q,"targets":[{"provider":"openai","weight":1}]}`, name, userID)
-	}
 	userRouting := func(userID string) string {
 		return `"routing":{"enabled":true,"scope":"user","scope_id":"` + userID + `"}`
 	}
 
-	status, body := call(t, ruleHandler.createRoutingRule, ruleBody("on-hidden-user", "hidden-user"), nil)
-	require.Equal(t, fasthttp.StatusBadRequest, status, "%v", body)
-	require.Equal(t, "user hidden-user: not found", modelRouterErrorMessage(body), "the answer is the store's message")
-	saved, err := base.GetRoutingRules(context.Background())
-	require.NoError(t, err)
-	require.Empty(t, saved, "a refused rule create saves nothing")
-	require.Empty(t, rules.reloaded, "and reloads nothing")
-
-	status, body = call(t, ruleHandler.createRoutingRule, ruleBody("on-visible-user", "visible-user"), nil)
-	require.Equal(t, fasthttp.StatusOK, status, "%v", body)
-	rule, _ := body["rule"].(map[string]any)
-	ruleID, _ := rule["id"].(string)
-	require.Equal(t, []string{ruleID}, rules.reloaded)
-
-	status, body = call(t, ruleHandler.updateRoutingRule, `{"scope_id":"hidden-user"}`, map[string]string{"rule_id": ruleID})
+	status, body := call(t, routerHandler.createModelRouter, modelRouterBody("on-hidden-user", "On hidden user", userRouting("hidden-user")), nil)
 	require.Equal(t, fasthttp.StatusBadRequest, status, "%v", body)
 	require.Equal(t, "user hidden-user: not found", modelRouterErrorMessage(body))
-	stored, err := base.GetRoutingRule(context.Background(), ruleID)
-	require.NoError(t, err)
-	require.Equal(t, "visible-user", *stored.ScopeID, "a refused rule update leaves the rule on its user")
-	require.Equal(t, []string{ruleID}, rules.reloaded, "and reloads nothing")
-
-	status, body = call(t, routerHandler.createModelRouter, modelRouterBody("on-hidden-user", "On hidden user", userRouting("hidden-user")), nil)
-	require.Equal(t, fasthttp.StatusBadRequest, status, "%v", body)
-	require.Equal(t, "user hidden-user: not found", modelRouterErrorMessage(body))
-	_, err = base.GetModelRouter(context.Background(), "on-hidden-user")
+	_, err := base.GetModelRouter(context.Background(), "on-hidden-user")
 	require.ErrorIs(t, err, configstore.ErrNotFound, "a refused router create saves nothing")
 	require.Empty(t, routers.reloadedRouters, "and reloads nothing")
 
@@ -1058,9 +740,6 @@ func TestRoutingWritesAnswer400WhenTheStoreRefusesTheScope(t *testing.T) {
 	require.Equal(t, "failed to get model router: database is locked", modelRouterErrorMessage(body))
 	require.Empty(t, routers.reloadedRouting, "and reloads nothing")
 
-	plainRules := &RoutingHandler{configStore: base, manager: &reloadRecordingRoutingManager{}}
-	status, body = call(t, plainRules.createRoutingRule, ruleBody("plain-store", "hidden-user"), nil)
-	require.Equal(t, fasthttp.StatusOK, status, "a store that holds no users accepts any user id: %v", body)
 	plainRouters := &RoutingHandler{configStore: base, manager: &modelRouterManagerFake{}}
 	modelRouterOK(t, plainRouters.createModelRouter, modelRouterBody("plain-store", "Plain store", userRouting("hidden-user")), nil)
 }

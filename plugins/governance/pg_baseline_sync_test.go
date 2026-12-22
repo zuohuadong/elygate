@@ -249,6 +249,7 @@ func TestGovernancePlugin_BaselineSyncLifecycleAndRace(t *testing.T) {
 		UsageResetEpoch: boundary.UnixNano(),
 	}
 	require.NoError(t, cs.DB().Create(budget).Error)
+	require.NoError(t, cs.UpdateClientConfig(ctx, &configstore.ClientConfig{}))
 
 	liveA, err := livestore.New()
 	require.NoError(t, err)

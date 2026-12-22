@@ -133,7 +133,7 @@ func TestModelCatalogAuditThroughManagementRoute(t *testing.T) {
 			hash, err := encrypt.Hash("catalog-test-password")
 			require.NoError(t, err)
 			handlers.SetLogger(noopTestLogger{})
-			auth, err := handlers.InitAuthMiddleware(cs, nil, nil, "")
+			auth, err := handlers.InitAuthMiddleware(cs, &configstore.ClientConfig{}, nil, nil, "")
 			require.NoError(t, err)
 			auth.UpdateAuthConfig(&configstore.AuthConfig{
 				IsEnabled: true, AdminUserName: schemas.NewSecretVar("catalog-admin"),

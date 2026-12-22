@@ -189,7 +189,7 @@ func TestManagementSkillAuditAfterPersistence(t *testing.T) {
 			for _, outcome := range []string{"success", "reread-error", "reread-panic", "write-error", "audit-error", "audit-error-panic"} {
 				t.Run(outcome, func(t *testing.T) {
 					store, cs := testControlPlaneStore(t)
-					auth, err := handlers.InitAuthMiddleware(cs, nil, nil, "")
+					auth, err := handlers.InitAuthMiddleware(cs, &configstore.ClientConfig{}, nil, nil, "")
 					require.NoError(t, err)
 					auth.UpdateAuthConfig(&configstore.AuthConfig{
 						IsEnabled: true, AdminUserName: schemas.NewSecretVar("skill-admin"), AdminPassword: schemas.NewSecretVar(hash),

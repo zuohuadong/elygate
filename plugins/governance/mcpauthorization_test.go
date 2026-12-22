@@ -60,7 +60,7 @@ func TestMCPExecutionAuthorization(t *testing.T) {
 // TestMCPExecutionAuthorizationRequiresHeaders keeps transport requirements ahead of tool approval.
 func TestMCPExecutionAuthorizationRequiresHeaders(t *testing.T) {
 	p := newPluginForMCPStamping(t, buildVKForMCPStamping(nil), false)
-	p.requiredHeaders = &[]string{"x-required"}
+	saveClientSettings(t, p.live, configstore.ClientConfig{RequiredHeaders: []string{"x-required"}})
 	ctx := presentCtx(mcpTestVKValue)
 	SetMCPExecutionAuthorization(ctx, "local", "local-read")
 	name := "local-read"

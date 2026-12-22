@@ -23,6 +23,7 @@ import (
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/encrypt"
 	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/framework/livestore/livestoretest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -43,15 +44,16 @@ func (f governanceAuthorizerFunc) Authorize(ctx context.Context, principal Admin
 	return f(ctx, principal, action, resource)
 }
 
-func (m *auditTestGovernanceManager) ReloadVirtualKey(ctx context.Context, id string, _ ...livestore.RefreshOption) (*configstoreTables.TableVirtualKey, error) {
+func (m auditTestGovernanceManager) ReloadVirtualKey(ctx context.Context, id string, _ ...livestore.RefreshOption) error {
 	m.reloadCalls++
 	if m.failReloadCall > 0 && m.reloadCalls == m.failReloadCall {
-		return nil, context.Canceled
+		return context.Canceled
 	}
-	return m.store.GetVirtualKey(ctx, id)
+	_, err := m.store.GetVirtualKey(ctx, id)
+	return err
 }
 
-func (m *auditTestGovernanceManager) RemoveVirtualKey(context.Context, string) error {
+func (m auditTestGovernanceManager) RemoveVirtualKey(context.Context, string) error {
 	return m.removeVirtualKeyErr
 }
 
@@ -73,7 +75,7 @@ func setupGovernanceAuditHandler(t *testing.T) (*GovernanceHandler, configstore.
 	t.Cleanup(func() { require.NoError(t, store.Close(context.Background())) })
 
 	manager := &auditTestGovernanceManager{store: store}
-	handler, err := NewGovernanceHandler(manager, store, nil, nil, nil, nil)
+	handler, err := NewGovernanceHandler(manager, store, livestoretest.Loaded(t), nil, nil, nil, nil)
 	require.NoError(t, err)
 	r := router.New()
 	handler.RegisterRoutes(r)
@@ -931,7 +933,7 @@ func TestGovernanceAuditBootstrapPreservesPreKeyringHistoryAcrossRotation(t *tes
 	require.NoError(t, store.DB().Model(&configstoreTables.TableGovernanceAuditPublicKey{}).Count(&publicKeyCount).Error)
 	require.Zero(t, publicKeyCount)
 
-	bootstrapped, err := NewGovernanceHandler(handler.manager, store, nil, nil, nil, nil)
+	bootstrapped, err := NewGovernanceHandler(handler.manager, store, livestoretest.Loaded(t), nil, nil, nil, nil)
 	require.NoError(t, err)
 	require.NoError(t, store.DB().Model(&configstoreTables.TableGovernanceAuditPublicKey{}).Count(&publicKeyCount).Error)
 	require.Equal(t, int64(1), publicKeyCount)
@@ -955,7 +957,7 @@ func TestGovernanceAuditBootstrapAllowsMissingEncryptionKey(t *testing.T) {
 	encrypt.Init("", &mockLogger{})
 	require.NoError(t, store.DB().Where("1 = 1").Delete(&configstoreTables.TableGovernanceAuditPublicKey{}).Error)
 
-	bootstrapped, err := NewGovernanceHandler(handler.manager, store, nil, nil, nil, nil)
+	bootstrapped, err := NewGovernanceHandler(handler.manager, store, livestoretest.Loaded(t), nil, nil, nil, nil)
 	require.NoError(t, err)
 	require.Nil(t, bootstrapped.audit)
 	r := router.New()

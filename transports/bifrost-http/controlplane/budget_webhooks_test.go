@@ -85,7 +85,7 @@ func budgetWebhookLogSource(t *testing.T) (logstore.LogStore, *logging.PluginLog
 	require.True(t, ok, "budget webhook tests require the production relational log store")
 	require.Equal(t, string(logConfig.Type), rdb.ScopedDB(ctx).Dialector.Name())
 	t.Logf("budget webhook log backend: %s", logConfig.Type)
-	plugin, err := logging.Init(ctx, &logging.Config{}, logger, logs, nil, nil, nil)
+	plugin, err := logging.Init(ctx, &logging.Config{}, logger, logs, nil, nil, nil, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 	return logs, plugin.GetPluginLogManager()
