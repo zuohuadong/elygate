@@ -11,7 +11,10 @@
     "test:relay-runtime": "bun test tests/runtime/relay.test.ts",
     "test:employee-runtime": "bun test tests/runtime/employee-login.test.ts",
     "test:routing-drafts-runtime": "bun test tests/runtime/routing-drafts.test.ts",
-    "copy-build": "rm -rf ../transports/bifrost-http/ui && cp -R out ../transports/bifrost-http/ui"
+    "copy-build": "rm -rf ../transports/bifrost-http/ui && cp -R out ../transports/bifrost-http/ui",
+    "fmt": "bun fmt --no-script --single-quote src tests vite.config.ts",
+    "fmt:check": "bun fmt --no-script --single-quote --check src tests vite.config.ts",
+    "fmt:changed": "bun fmt --no-script --single-quote --changed"
   },
   "dependencies": {
     "@lucide/svelte": "1.88.0",
